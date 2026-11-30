@@ -20,6 +20,11 @@ import {
   isTikTokPhotoSlideshow,
   ensureWhatsAppCompatibleVideo,
   INSTAGRAM_VIDEO_FORMAT,
+  normalizeInstagramUrl,
+  buildInstagramMirrorUrls,
+  extractInstagramEmbedMedia,
+  resolveInstagramMirrorMedia,
+  buildInstagramFailureError,
 } from '../src/utils/helpers.js';
 
 const execFileAsync = promisify(execFile);
@@ -245,6 +250,100 @@ console.log('🧪 Iniciando testes de YouTube, Instagram, TikTok e yt-dlp...');
       }
     }
   }
+}
+
+// 9. Fallback externo de Instagram (mirrors de embed), normalização de URL e erro 429
+{
+  assert.strictEqual(
+    normalizeInstagramUrl('https://www.instagram.com/reel/DgQj6gth2VE/?igsh=xyz#frag'),
+    'https://www.instagram.com/reel/DgQj6gth2VE/'
+  );
+  assert.strictEqual(
+    normalizeInstagramUrl('instagram.com/reel/DgQj6gth2VE?utm_source=ig'),
+    'https://instagram.com/reel/DgQj6gth2VE'
+  );
+
+  const mirrors = buildInstagramMirrorUrls('https://www.instagram.com/reel/DgQj6gth2VE/?igsh=abc');
+  assert.deepStrictEqual(mirrors, [
+    'https://www.kkinstagram.com/reel/DgQj6gth2VE',
+    'https://www.eeinstagram.com/reel/DgQj6gth2VE',
+  ]);
+  assert.deepStrictEqual(
+    buildInstagramMirrorUrls('https://instagr.am/p/DgN0gMNzAQP/'),
+    [
+      'https://www.kkinstagram.com/p/DgN0gMNzAQP',
+      'https://www.eeinstagram.com/p/DgN0gMNzAQP',
+    ]
+  );
+
+  const eeHtml = '<meta property="og:video" content="/videos/DgQj6gth2VE/1?audio=1&amp;dl=1"/>';
+  assert.deepStrictEqual(
+    extractInstagramEmbedMedia(eeHtml, 'https://www.eeinstagram.com/reel/DgQj6gth2VE'),
+    { type: 'video', url: 'https://www.eeinstagram.com/videos/DgQj6gth2VE/1?audio=1&dl=1' }
+  );
+
+  const reversedAttrHtml = '<meta content="https://cdninstagram.com/v/video.mp4?a=1&amp;b=2" property="og:video:secure_url">';
+  assert.deepStrictEqual(
+    extractInstagramEmbedMedia(reversedAttrHtml, 'https://www.kkinstagram.com/reel/abc'),
+    { type: 'video', url: 'https://cdninstagram.com/v/video.mp4?a=1&b=2' }
+  );
+
+  const notFoundHtml = '<meta property="og:description" content="Post not found"/>';
+  assert.strictEqual(
+    extractInstagramEmbedMedia(notFoundHtml, 'https://www.eeinstagram.com/reel/abc').type,
+    'not_found'
+  );
+
+  const imageOnlyHtml = '<meta property="og:image" content="https://scontent.cdninstagram.com/v/photo.jpg"/>';
+  assert.strictEqual(
+    extractInstagramEmbedMedia(imageOnlyHtml, 'https://www.kkinstagram.com/p/abc').type,
+    'image'
+  );
+
+  // resolveInstagramMirrorMedia: 302 direto para CDN MP4
+  const resRedirectVideo = await resolveInstagramMirrorMedia(
+    'https://www.kkinstagram.com/reel/DgQj6gth2VE',
+    async () => ({
+      status: 302,
+      headers: { location: 'https://scontent-gru1-1.cdninstagram.com/o1/v/video.mp4?oh=123' },
+      data: '',
+    })
+  );
+  assert.deepStrictEqual(resRedirectVideo, {
+    type: 'video',
+    url: 'https://scontent-gru1-1.cdninstagram.com/o1/v/video.mp4?oh=123',
+  });
+
+  // resolveInstagramMirrorMedia: rejeita redirect de volta para login/instagram.com
+  await assert.rejects(
+    () => resolveInstagramMirrorMedia('https://www.kkinstagram.com/reel/priv', async () => ({
+      status: 302,
+      headers: { location: 'https://www.instagram.com/accounts/login/' },
+      data: '',
+    })),
+    /login|inválido|indisponível/i
+  );
+
+  // resolveInstagramMirrorMedia: 302 direto para imagem
+  const resRedirectImg = await resolveInstagramMirrorMedia(
+    'https://www.kkinstagram.com/p/foto123',
+    async () => ({
+      status: 302,
+      headers: { location: 'https://scontent-gru1-1.cdninstagram.com/v/foto.jpg?oe=123' },
+      data: '',
+    })
+  );
+  assert.strictEqual(resRedirectImg.type, 'image');
+
+  // buildInstagramFailureError deve detectar HTTP 429 / Too Many Requests
+  const err429 = buildInstagramFailureError(
+    new Error('ERROR: [Instagram] DgQj6gth2VE: Unable to download webpage: HTTP Error 429: Too Many Requests'),
+    'video'
+  );
+  assert(/INSTAGRAM_COOKIES|COBALT_API_URL/i.test(err429.message), `Esperava dica de cookies/Cobalt para 429, veio: ${err429.message}`);
+
+  const errNoVideo = buildInstagramFailureError(new Error('There is no video in this post'), 'video');
+  assert(/apenas foto/i.test(errNoVideo.message));
 }
 
 console.log('✅ Todos os testes de YouTube, Instagram, TikTok e yt-dlp passaram!');

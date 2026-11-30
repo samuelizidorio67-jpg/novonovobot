@@ -7,6 +7,7 @@ import yts from 'yt-search';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import { pipeline } from 'stream/promises';
 
 import { DATA_DIR, COOKIES_PATH, IG_COOKIES_PATH } from '../config/paths.js';
 
@@ -1660,6 +1661,210 @@ export function buildInstagramYtDlpAttempts(hasIgCookies) {
   return attempts;
 }
 
+const INSTAGRAM_EMBED_MIRRORS = [
+  'https://www.kkinstagram.com',
+  'https://www.eeinstagram.com',
+];
+
+const INSTAGRAM_EMBED_BOT_UA = 'Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)';
+
+/** Normaliza URL do Instagram removendo query/fragmento e garantindo protocolo HTTPS. */
+export function normalizeInstagramUrl(url) {
+  let raw = String(url || '').trim();
+  if (!raw) return '';
+  if (!/^https?:\/\//i.test(raw)) {
+    raw = `https://${raw.replace(/^\/+/, '')}`;
+  }
+  return raw.split('#')[0].split('?')[0].trim();
+}
+
+/** Gera URLs candidatas de mirrors públicos de embed para uma URL do Instagram. */
+export function buildInstagramMirrorUrls(url) {
+  const cleanUrl = normalizeInstagramUrl(url);
+  if (!cleanUrl) return [];
+  try {
+    const parsed = new URL(cleanUrl);
+    const pathname = parsed.pathname.replace(/\/+$/, '');
+    if (!pathname || pathname === '/') return [];
+    return INSTAGRAM_EMBED_MIRRORS.map((base) => `${base}${pathname}`);
+  } catch (_) {
+    return [];
+  }
+}
+
+function unescapeHtmlEntities(str) {
+  return String(str || '').replace(/&amp;/g, '&').trim();
+}
+
+function extractMetaContent(html, keys) {
+  const pattern = keys.join('|');
+  const forward = new RegExp(`<meta\\b[^>]*?(?:property|name)=["'](?:${pattern})["'][^>]*?content=["']([^"']+)["']`, 'i');
+  const reverse = new RegExp(`<meta\\b[^>]*?content=["']([^"']+)["'][^>]*?(?:property|name)=["'](?:${pattern})["']`, 'i');
+  const match = html.match(forward) || html.match(reverse);
+  return match?.[1] ? unescapeHtmlEntities(match[1]) : null;
+}
+
+/** Extrai URL de vídeo (ou detecta post só de foto / inexistente) do HTML de embed. */
+export function extractInstagramEmbedMedia(html, baseUrl) {
+  const body = String(html || '');
+  const rawVideo = extractMetaContent(body, ['og:video:secure_url', 'og:video', 'twitter:player:stream'])
+    || body.match(/<(?:video|source)\b[^>]*?\bsrc=["']([^"']+)["']/i)?.[1];
+
+  if (rawVideo) {
+    try {
+      return { type: 'video', url: new URL(unescapeHtmlEntities(rawVideo), baseUrl).toString() };
+    } catch (_) {}
+  }
+
+  if (/post not found|page not found|content unavailable/i.test(body)) {
+    return { type: 'not_found' };
+  }
+
+  const rawImage = extractMetaContent(body, ['og:image:secure_url', 'og:image']);
+  if (rawImage && !/static\.cdninstagram\.com\/rsrc\.php/i.test(rawImage)) {
+    try {
+      return { type: 'image', url: new URL(unescapeHtmlEntities(rawImage), baseUrl).toString() };
+    } catch (_) {}
+  }
+
+  return { type: 'unknown' };
+}
+
+function isDisallowedInstagramRedirect(targetUrl) {
+  try {
+    const u = new URL(targetUrl);
+    const host = u.hostname.toLowerCase();
+    if (host === 'instagram.com' || host.endsWith('.instagram.com')) return true;
+    if (host.includes('kkclip.com') || host.includes('effectivegatecpm')) return true;
+    if (/\/accounts\/login/i.test(u.pathname)) return true;
+    return false;
+  } catch (_) {
+    return true;
+  }
+}
+
+/** Consulta um mirror de embed e resolve a URL direta de vídeo/imagem sem seguir redirecionamentos inseguros. */
+export async function resolveInstagramMirrorMedia(mirrorUrl, fetchFn = axios.get) {
+  const res = await fetchFn(mirrorUrl, {
+    timeout: 12000,
+    maxRedirects: 0,
+    validateStatus: (s) => s >= 200 && s < 400,
+    responseType: 'text',
+    headers: {
+      'User-Agent': INSTAGRAM_EMBED_BOT_UA,
+      Accept: 'text/html,application/xhtml+xml,video/mp4,*/*',
+    },
+  });
+
+  const location = res?.headers?.location;
+  if (res?.status >= 300 && res?.status < 400 && location) {
+    const resolved = new URL(location, mirrorUrl).toString();
+    if (isDisallowedInstagramRedirect(resolved)) {
+      throw new Error('Mirror redirecionou para página de login ou destino inválido');
+    }
+    const cleanPath = resolved.split('?')[0];
+    if (/\.(jpe?g|png|webp)$/i.test(cleanPath) && !/\.mp4$/i.test(cleanPath)) {
+      return { type: 'image', url: resolved };
+    }
+    return { type: 'video', url: resolved };
+  }
+
+  const contentType = String(res?.headers?.['content-type'] || '').toLowerCase();
+  if (contentType.startsWith('image/')) {
+    return { type: 'image', url: mirrorUrl };
+  }
+  if (contentType.startsWith('video/')) {
+    return { type: 'video', url: mirrorUrl };
+  }
+
+  const parsed = extractInstagramEmbedMedia(res?.data, mirrorUrl);
+  if (parsed.type === 'not_found' || parsed.type === 'unknown') {
+    throw new Error('Mirror não retornou vídeo válido ou publicação indisponível');
+  }
+  return parsed;
+}
+
+async function downloadInstagramStreamToFile(streamUrl, destPath) {
+  const res = await axios.get(streamUrl, {
+    responseType: 'stream',
+    timeout: 60000,
+    maxRedirects: 5,
+    maxContentLength: MAX_WHATSAPP_VIDEO_BYTES,
+    maxBodyLength: MAX_WHATSAPP_VIDEO_BYTES,
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
+      Referer: 'https://www.instagram.com/',
+    },
+  });
+
+  const ct = String(res.headers?.['content-type'] || '').toLowerCase();
+  if (ct.startsWith('image/')) {
+    res.data.destroy?.();
+    throw new Error('There is no video in this post');
+  }
+  if (ct.includes('text/html') || ct.includes('application/json')) {
+    res.data.destroy?.();
+    throw new Error(`Mirror retornou conteúdo inesperado (${ct})`);
+  }
+
+  try {
+    await pipeline(res.data, fs.createWriteStream(destPath));
+  } catch (err) {
+    try { fs.unlinkSync(destPath); } catch (_) {}
+    throw err;
+  }
+}
+
+export async function downloadInstagramViaEmbedMirrors(cleanUrl, kind) {
+  const mirrorUrls = buildInstagramMirrorUrls(cleanUrl);
+  if (!mirrorUrls.length) {
+    throw new Error('URL do Instagram inválida para fallback');
+  }
+
+  const isAudio = kind === 'audio';
+  let lastErr = null;
+
+  for (const mirrorUrl of mirrorUrls) {
+    const mirrorHost = new URL(mirrorUrl).hostname;
+    const rawTmp = path.join(os.tmpdir(), `ig-mirror-${Date.now()}-${Math.floor(Math.random() * 1e4)}.mp4`);
+    try {
+      const media = await resolveInstagramMirrorMedia(mirrorUrl);
+      if (media.type === 'image') {
+        throw new Error('There is no video in this post');
+      }
+
+      await downloadInstagramStreamToFile(media.url, rawTmp);
+
+      if (isAudio) {
+        const mp3Tmp = path.join(os.tmpdir(), `ig-audio-${Date.now()}.mp3`);
+        try {
+          await convertToMp3(rawTmp, mp3Tmp);
+        } finally {
+          try { if (fs.existsSync(rawTmp)) fs.unlinkSync(rawTmp); } catch (_) {}
+        }
+        if (!fs.existsSync(mp3Tmp) || fs.statSync(mp3Tmp).size < 1000) {
+          throw new Error('Não foi possível extrair áudio deste vídeo do Instagram');
+        }
+        console.log(`[download] ✅ Áudio do Instagram via mirror (${mirrorHost})`);
+        return { filePath: mp3Tmp, title: 'Áudio do Instagram', author: 'Instagram', url: cleanUrl };
+      }
+
+      const finalFile = await finalizeWhatsappVideo(rawTmp);
+      console.log(`[download] ✅ Vídeo do Instagram via mirror (${mirrorHost})`);
+      return { filePath: finalFile, title: 'Vídeo do Instagram', author: 'Instagram', url: cleanUrl };
+    } catch (err) {
+      try { if (fs.existsSync(rawTmp)) fs.unlinkSync(rawTmp); } catch (_) {}
+      if (/There is no video in this post/i.test(err?.message || '')) {
+        throw err;
+      }
+      lastErr = err;
+      console.warn(`⚠️ Instagram mirror (${mirrorHost}) falhou: ${(err?.message || '').slice(0, 120)}`);
+    }
+  }
+
+  throw lastErr || new Error('Todos os mirrors do Instagram falharam');
+}
+
 function buildInstagramBaseArgs(withCookies, impersonate) {
   const args = [
     '--no-playlist',
@@ -1681,14 +1886,14 @@ function buildInstagramBaseArgs(withCookies, impersonate) {
   return args;
 }
 
-function buildInstagramFailureError(primaryErr, kind) {
+export function buildInstagramFailureError(primaryErr, kind) {
   const msg = String(primaryErr?.message || '');
   const label = kind === 'audio' ? 'áudio' : 'vídeo';
   const hasIgCookies = checkValidInstagramCookies();
-  if (/rate-limit|login page|not granting access|require_login|cookies/i.test(msg)) {
+  if (/rate-limit|\b429\b|Too Many Requests|login page|not granting access|require_login|cookies/i.test(msg)) {
     const hint = hasIgCookies
-      ? 'Os cookies em INSTAGRAM_COOKIES expiraram ou o IP sofreu rate-limit — renove INSTAGRAM_COOKIES ou configure COBALT_API_URL.'
-      : 'O Instagram bloqueou o acesso anônimo no IP do servidor — configure INSTAGRAM_COOKIES (cookies do instagram.com) ou COBALT_API_URL no Railway.';
+      ? 'Cookies em INSTAGRAM_COOKIES expiraram ou IP sofreu 429 — renove INSTAGRAM_COOKIES ou configure COBALT_API_URL.'
+      : 'Instagram bloqueou o IP do servidor (429) — configure INSTAGRAM_COOKIES ou COBALT_API_URL no servidor.';
     return new Error(hint);
   }
   if (/There is no video in this post/i.test(msg)) {
@@ -1699,7 +1904,7 @@ function buildInstagramFailureError(primaryErr, kind) {
 
 async function downloadInstagramMedia(url, kind = 'video') {
   await ensureLatestYtDlp();
-  const cleanUrl = String(url || '').split('?')[0].trim();
+  const cleanUrl = normalizeInstagramUrl(url);
   const isAudio = kind === 'audio';
   const tmpFile = path.join(os.tmpdir(), isAudio ? `ig-audio-${Date.now()}.mp3` : `ig-raw-${Date.now()}.mp4`);
   const mediaArgs = isAudio
@@ -1714,13 +1919,26 @@ async function downloadInstagramMedia(url, kind = 'video') {
     try {
       await runYtDlpExecFile([cleanUrl, ...buildInstagramBaseArgs(attempt.withCookies, attempt.impersonate), ...mediaArgs]);
       if (isAudio) {
+        if (!fs.existsSync(tmpFile) || fs.statSync(tmpFile).size < 1000) {
+          throw new Error('yt-dlp concluiu mas não gerou arquivo de áudio');
+        }
         return { filePath: tmpFile, title: 'Áudio do Instagram', author: 'Instagram', url: cleanUrl };
       }
       const finalFile = await finalizeWhatsappVideo(tmpFile);
       return { filePath: finalFile, title: 'Vídeo do Instagram', author: 'Instagram', url: cleanUrl };
     } catch (err) {
       ytDlpError = err;
-      console.warn(`⚠️ Instagram (${attempt.name}) falhou: ${(err.message || '').slice(0, 120)}`);
+      const errMsg = err?.message || '';
+      console.warn(`⚠️ Instagram (${attempt.name}) falhou: ${errMsg.slice(0, 120)}`);
+      if (/There is no video in this post/i.test(errMsg)) {
+        throw buildInstagramFailureError(err, kind);
+      }
+      if (/limite de envio do WhatsApp/i.test(errMsg)) {
+        throw err;
+      }
+      if (!attempt.withCookies && /\b429\b|Too Many Requests|rate-limit/i.test(errMsg)) {
+        break;
+      }
     }
   }
 
@@ -1730,8 +1948,24 @@ async function downloadInstagramMedia(url, kind = 'video') {
       if (!isAudio) res.filePath = await finalizeWhatsappVideo(res.filePath);
       return res;
     } catch (err) {
+      if (/limite de envio do WhatsApp/i.test(err?.message || '')) {
+        throw err;
+      }
       console.warn('⚠️ Cobalt falhou no Instagram:', err.message?.slice(0, 120));
     }
+  }
+
+  try {
+    return await downloadInstagramViaEmbedMirrors(cleanUrl, kind);
+  } catch (err) {
+    if (/There is no video in this post/i.test(err?.message || '')) {
+      throw buildInstagramFailureError(err, kind);
+    }
+    if (/limite de envio do WhatsApp/i.test(err?.message || '')) {
+      throw err;
+    }
+    console.warn('⚠️ Mirrors do Instagram falharam:', err.message?.slice(0, 120));
+    if (!ytDlpError) ytDlpError = err;
   }
 
   console.error(`Erro no downloadInstagram${isAudio ? 'Audio' : 'Video'}:`, ytDlpError);

@@ -1,6 +1,8 @@
 /**
  * Utilitários de sessão do WhatsApp.
  *
+ * - Resolução da versão mais recente do WhatsApp Web com fallbacks (sw.js ->
+ *   monorepo oficial do Baileys -> fetchLatestBaileysVersion quando isLatest=true).
  * - Cache de tentativas de retry no formato que o Baileys espera (get/set/del).
  * - Filtro do ruído de "Bad MAC": o libsignal imprime o stack trace inteiro a
  *   cada mensagem que não consegue descriptografar, o que inunda o log.
@@ -8,6 +10,86 @@
  *   conversa falha várias vezes seguidas (a sessão fica dessincronizada e a
  *   conversa só volta depois de renegociar as chaves).
  */
+
+import axios from 'axios';
+
+export const WA_WEB_SW_URL = 'https://web.whatsapp.com/sw.js';
+export const BAILEYS_MONOREPO_VERSION_URL =
+  'https://raw.githubusercontent.com/WhiskeySockets/Baileys/master/packages/baileys/src/Defaults/baileys-version.json';
+
+const WA_WEB_DEFAULT_HEADERS = {
+  'sec-fetch-site': 'none',
+  'user-agent':
+    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+};
+const REGEX_CLIENT_REVISION = /\\?"client_revision\\?":\s*(\d+)/;
+
+function ehTuplaDeVersaoValida(version) {
+  return (
+    Array.isArray(version) &&
+    version.length === 3 &&
+    version.every((n) => Number.isInteger(n) && n > 0)
+  );
+}
+
+/**
+ * Busca a versão mais recente do WhatsApp Web evitando o fallback obsoleto do
+ * Baileys 6.x quando `fetchLatestBaileysVersion` recebe 404 (isLatest=false).
+ */
+export async function resolverVersaoWaWeb({
+  httpGet = axios.get,
+  fetchBaileysVersion,
+  timeout = 10000
+} = {}) {
+  const erros = [];
+
+  try {
+    const res = await httpGet(WA_WEB_SW_URL, {
+      timeout,
+      responseType: 'text',
+      headers: WA_WEB_DEFAULT_HEADERS
+    });
+    const body = typeof res?.data === 'string' ? res.data : '';
+    const match = body.match(REGEX_CLIENT_REVISION);
+    const revision = match?.[1] ? Number.parseInt(match[1], 10) : NaN;
+    const version = [2, 3000, revision];
+    if (ehTuplaDeVersaoValida(version)) {
+      return { version, isLatest: true, fonte: 'wa-web', erros };
+    }
+    erros.push('wa-web: client_revision não encontrado em sw.js');
+  } catch (err) {
+    erros.push(`wa-web: ${err?.message || err}`);
+  }
+
+  try {
+    const res = await httpGet(BAILEYS_MONOREPO_VERSION_URL, {
+      timeout,
+      responseType: 'json'
+    });
+    const payload = typeof res?.data === 'string' ? JSON.parse(res.data) : res?.data;
+    if (ehTuplaDeVersaoValida(payload?.version)) {
+      return { version: payload.version, isLatest: true, fonte: 'baileys-github', erros };
+    }
+    erros.push('baileys-github: campo version ausente ou inválido');
+  } catch (err) {
+    erros.push(`baileys-github: ${err?.message || err}`);
+  }
+
+  if (typeof fetchBaileysVersion === 'function') {
+    try {
+      const latest = await fetchBaileysVersion({ timeout });
+      if (latest?.isLatest === true && ehTuplaDeVersaoValida(latest.version)) {
+        return { version: latest.version, isLatest: true, fonte: 'baileys', erros };
+      }
+      const detalhe = latest?.error?.message || 'versão retornada não é a mais recente (isLatest=false)';
+      erros.push(`baileys: ${detalhe}`);
+    } catch (err) {
+      erros.push(`baileys: ${err?.message || err}`);
+    }
+  }
+
+  return { version: undefined, isLatest: false, fonte: 'padrao-interno', erros };
+}
 
 /** O Baileys usa get/set/del; um Map simples quebra o limite de tentativas. */
 export function criarCacheDeTentativas(ttlMs = 60 * 60 * 1000) {

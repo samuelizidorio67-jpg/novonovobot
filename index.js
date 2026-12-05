@@ -8,7 +8,7 @@ import http from 'http';
 import { loadDatabase } from './src/database.js';
 import { initSqlite } from './src/database/sqlite.js';
 import { ensureDataDir, SESSION_DIR, IS_PERSISTENT, DATA_DIR } from './src/config/paths.js';
-import { criarCacheDeTentativas, instalarFiltroDeRuidoDeSessao, criarRegistradorDeFalhas } from './src/utils/sessionTools.js';
+import { criarCacheDeTentativas, instalarFiltroDeRuidoDeSessao, criarRegistradorDeFalhas, resolverVersaoWaWeb } from './src/utils/sessionTools.js';
 import { ensureLatestYtDlp } from './src/utils/helpers.js';
 import { recordIncomingViewOnce, recordUnavailableViewOnce } from './src/utils/viewOnceManager.js';
 import { handleMessages } from './src/messageHandler.js';
@@ -78,14 +78,16 @@ async function startBot() {
   // Define diretório de sessão para salvar as credenciais de autenticação
   const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
 
-  // Obtém a versão mais recente suportada do WhatsApp Web para evitar erros de handshake (como 405)
+  // Obtém a versão mais recente do WhatsApp Web (evitando o 404/isLatest=false silencioso do Baileys 6.x)
   let version;
-  try {
-    const latest = await fetchLatestBaileysVersion();
-    version = latest.version;
-    console.log(`🌐 Usando a versão do WhatsApp Web: v${version.join('.')}`);
-  } catch (err) {
-    console.warn('⚠️ Não foi possível buscar a versão mais recente do WA Web, usando padrão interno do Baileys.', err);
+  const versaoInfo = await resolverVersaoWaWeb({
+    fetchBaileysVersion: fetchLatestBaileysVersion
+  });
+  if (versaoInfo.isLatest && versaoInfo.version) {
+    version = versaoInfo.version;
+    console.log(`🌐 Usando a versão do WhatsApp Web: v${version.join('.')} (fonte: ${versaoInfo.fonte})`);
+  } else {
+    console.warn(`⚠️ Não foi possível buscar a versão mais recente do WA Web (${versaoInfo.erros.join(' | ') || 'sem detalhes'}). Usando padrão interno do Baileys.`);
   }
 
   // Chaves Signal com cache (usadas no socket e no reset de sessão)
@@ -102,7 +104,7 @@ async function startBot() {
 
   // Inicializa o socket do Baileys com cache de chaves Signal e tratamento de retries
   const rawSock = makeWASocket({
-    version,
+    ...(version ? { version } : {}),
     auth: {
       creds: state.creds,
       keys

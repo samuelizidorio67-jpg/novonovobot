@@ -1,10 +1,56 @@
-import pino from 'pino';
+import { jidNormalizedUser } from '@whiskeysockets/baileys';
 
 export const Priority = {
   HIGH: 1,    // Erros, confirmações, avisos, QR code, logins
   NORMAL: 2,  // Mensagens comuns, IA, figurinhas, OCR
   LOW: 3      // Heavy downloads (/play, /video, etc.)
 };
+
+const PREFERRED_JID_TTL_MS = 30 * 60 * 1000; // 30 minutos
+const MAX_ROUTING_CACHE_SIZE = 500;
+
+export function isBadRequestError(err) {
+  if (!err) return false;
+  const code = Number(err?.data);
+  const outputCode = Number(err?.output?.statusCode);
+  const msg = String(err?.message || '').toLowerCase();
+  return code === 400 || outputCode === 400 || msg === 'bad-request' || msg.includes('bad-request');
+}
+
+function isPrivateChatJid(jid) {
+  return (
+    typeof jid === 'string' &&
+    (jid.endsWith('@s.whatsapp.net') || jid.endsWith('@c.us') || jid.endsWith('@lid'))
+  );
+}
+
+function normalizeJidSimple(jid) {
+  if (!jid || typeof jid !== 'string') return '';
+  try {
+    return jidNormalizedUser(jid);
+  } catch (_) {
+    return jid.split(':')[0];
+  }
+}
+
+export function getBrazilianPhoneVariant(jid) {
+  const norm = normalizeJidSimple(jid);
+  if (!norm.endsWith('@s.whatsapp.net')) return null;
+
+  // Celular brasileiro sem o 9º dígito (55 + DD + [6-9]XXXXXXX) -> adiciona 9
+  const match8 = norm.match(/^55(\d{2})([6-9]\d{7})@s\.whatsapp\.net$/);
+  if (match8) {
+    return `55${match8[1]}9${match8[2]}@s.whatsapp.net`;
+  }
+
+  // Celular brasileiro com o 9º dígito (55 + DD + 9 + [6-9]XXXXXXX) -> remove 9
+  const match9 = norm.match(/^55(\d{2})9([6-9]\d{7})@s\.whatsapp\.net$/);
+  if (match9) {
+    return `55${match9[1]}${match9[2]}@s.whatsapp.net`;
+  }
+
+  return null;
+}
 
 class QueueManager {
   constructor() {
@@ -15,6 +61,10 @@ class QueueManager {
     // Fila de Comandos Pesados (/play, /video, /ia, /tts, /ocr) por Chat JID: Map<chatJid, Array<HeavyTask>>
     this.heavyQueues = new Map();
     this.isProcessingHeavyMap = new Map();
+
+    // Mapeia aliases de chats privados (@lid <-> @s.whatsapp.net) e JID preferido após fallback de bad-request
+    this.chatAliases = new Map();
+    this.preferredJidCache = new Map();
 
     // Configuração de delay humanizado (2000ms a 3000ms, 2.0s a 3.0s)
     this.minDelay = 2000;
@@ -29,6 +79,114 @@ class QueueManager {
       totalDelayMs: 0,
       delaySamples: 0
     };
+  }
+
+  registerChatAliases(jids = []) {
+    const clean = [];
+    for (const raw of jids) {
+      if (!isPrivateChatJid(raw)) continue;
+      const norm = normalizeJidSimple(raw);
+      if (norm && !clean.includes(norm)) clean.push(norm);
+    }
+    if (clean.length < 2) return;
+
+    const merged = new Set(clean);
+    for (const jid of clean) {
+      const existing = this.chatAliases.get(jid);
+      if (existing) {
+        for (const alias of existing) merged.add(alias);
+      }
+    }
+
+    const mergedList = Array.from(merged);
+    for (const jid of mergedList) {
+      this.chatAliases.set(jid, mergedList);
+      if (this.chatAliases.size > MAX_ROUTING_CACHE_SIZE) {
+        this.chatAliases.delete(this.chatAliases.keys().next().value);
+      }
+    }
+  }
+
+  getPreferredJid(jid) {
+    const norm = normalizeJidSimple(jid);
+    if (!norm) return null;
+    const entry = this.preferredJidCache.get(norm);
+    if (!entry) return null;
+    if (Date.now() > entry.expiresAt) {
+      this.preferredJidCache.delete(norm);
+      return null;
+    }
+    return entry.jid;
+  }
+
+  setPreferredJid(fromJid, targetJid) {
+    const normFrom = normalizeJidSimple(fromJid);
+    const normTarget = normalizeJidSimple(targetJid);
+    if (!normFrom || !normTarget || normFrom === normTarget) return;
+    this.preferredJidCache.set(normFrom, {
+      jid: normTarget,
+      expiresAt: Date.now() + PREFERRED_JID_TTL_MS
+    });
+    if (this.preferredJidCache.size > MAX_ROUTING_CACHE_SIZE) {
+      this.preferredJidCache.delete(this.preferredJidCache.keys().next().value);
+    }
+  }
+
+  clearRoutingCache() {
+    this.chatAliases.clear();
+    this.preferredJidCache.clear();
+  }
+
+  collectFallbackJids(primaryJid, originalJid, options = {}) {
+    if (!isPrivateChatJid(primaryJid) && !isPrivateChatJid(originalJid)) {
+      return [];
+    }
+
+    const normPrimary = normalizeJidSimple(primaryJid);
+    const normOriginal = normalizeJidSimple(originalJid);
+    const candidates = [];
+    const addCandidate = (cand) => {
+      if (!isPrivateChatJid(cand)) return;
+      const norm = normalizeJidSimple(cand);
+      if (!norm || norm === normPrimary || candidates.includes(norm)) return;
+      candidates.push(norm);
+    };
+
+    // Se estávamos usando um JID memorizado diferente do original, tenta o original de volta
+    if (normOriginal && normOriginal !== normPrimary) {
+      addCandidate(normOriginal);
+    }
+
+    // 1. Aliases diretos presentes na mensagem citada (apenas para PV)
+    const quotedKey = options?.quoted?.key;
+    if (quotedKey && !String(quotedKey.remoteJid || '').endsWith('@g.us')) {
+      addCandidate(quotedKey.remoteJid);
+      addCandidate(quotedKey.remoteJidAlt);
+      if (!quotedKey.fromMe) {
+        addCandidate(quotedKey.senderLid);
+        addCandidate(quotedKey.senderPn);
+        addCandidate(quotedKey.participantLid);
+        addCandidate(quotedKey.participantPn);
+        addCandidate(quotedKey.participantAlt);
+      }
+    }
+
+    // 2. Aliases conhecidos da conversa registrados no messageHandler
+    for (const key of [normOriginal, normPrimary]) {
+      const known = this.chatAliases.get(key);
+      if (known) {
+        for (const alias of known) addCandidate(alias);
+      }
+    }
+
+    // 3. Variante brasileira com/sem 9º dígito (ex: 557181756869 <-> 5571981756869)
+    const pnSources = [normPrimary, normOriginal, ...candidates];
+    for (const src of pnSources) {
+      const variant = getBrazilianPhoneVariant(src);
+      if (variant) addCandidate(variant);
+    }
+
+    return candidates;
   }
 
   log(msg) {
@@ -169,17 +327,46 @@ class QueueManager {
   async sendWithRetry(sock, jid, content, options, customDelays = [2000, 4000, 8000]) {
     const rawSock = sock._rawSock || sock;
     const delays = customDelays;
+    const normOriginal = normalizeJidSimple(jid);
+    const preferredJid = isPrivateChatJid(jid) ? this.getPreferredJid(jid) : null;
+    const activeJid = preferredJid || jid;
     let attempt = 0;
 
     while (attempt <= delays.length) {
       try {
-        const result = await rawSock.sendMessage(jid, content, options);
+        const result = await rawSock.sendMessage(activeJid, content, options);
         return result;
       } catch (err) {
+        if (isBadRequestError(err)) {
+          if (preferredJid) {
+            this.preferredJidCache.delete(normOriginal);
+          }
+
+          const fallbacks = this.collectFallbackJids(activeJid, jid, options);
+          let lastErr = err;
+
+          for (const altJid of fallbacks) {
+            try {
+              const result = await rawSock.sendMessage(altJid, content, options);
+              this.setPreferredJid(jid, altJid);
+              console.warn(`[QUEUE FALLBACK] Envio para ${activeJid} falhou com bad-request; entregue via ${altJid}.`);
+              return result;
+            } catch (altErr) {
+              lastErr = altErr;
+              if (!isBadRequestError(altErr)) {
+                break;
+              }
+            }
+          }
+
+          this.logErr(`Falha definitiva ao enviar mensagem (bad-request para ${activeJid}).`, lastErr);
+          throw lastErr;
+        }
+
         attempt++;
         if (attempt <= delays.length) {
           const retryDelay = delays[attempt - 1];
-          console.warn(`[QUEUE RETRY] Falha no envio para ${jid}. Tentativa ${attempt}/${delays.length}. Aguardando ${retryDelay / 1000}s...`);
+          console.warn(`[QUEUE RETRY] Falha no envio para ${activeJid}. Tentativa ${attempt}/${delays.length}. Aguardando ${retryDelay / 1000}s...`);
           await new Promise(resolve => setTimeout(resolve, retryDelay));
         } else {
           this.logErr('Falha definitiva ao enviar mensagem.', err);

@@ -6,6 +6,8 @@ import {
   findViewOnce,
   recordIncomingViewOnce,
   recordUnavailableViewOnce,
+  isAbsentContentStub,
+  collectChatKeys,
   downloadViewOnceFile,
   toBuffer,
   unwrapMessageContent
@@ -314,6 +316,72 @@ await handleMediaCommands(
 );
 assert.strictEqual(mockSent.length, 1);
 assert(mockSent[0].content.text.includes('unavailable'), 'Dono deve receber diagnóstico claro quando mídia chegar unavailable');
+
+// 14. Stub "Message absent from node" (onlyById) e mídia view-once recebida sem mediaKey
+assert.strictEqual(
+  isAbsentContentStub({ key: { remoteJid: '120363040000000003@g.us', id: 'ABSENT_1' }, messageStubParameters: ['Message absent from node'] }),
+  true,
+  'Deve identificar stub Message absent from node'
+);
+assert.strictEqual(
+  isAbsentContentStub({ key: { remoteJid: '120363040000000003@g.us', id: 'OK_1' }, message: { conversation: 'oi' } }),
+  false,
+  'Mensagem com conteúdo não é stub ausente'
+);
+
+recordUnavailableViewOnce(
+  { key: { remoteJid: '120363040000000003@g.us', id: 'ABSENT_1' } },
+  null,
+  { onlyById: true, reason: 'absent_node' }
+);
+// Sem citação no chat não deve acusar unavailable por engano
+const noQuoteAbsentChat = findViewOnce(
+  { key: { remoteJid: '120363040000000003@g.us', id: 'CMD_NO_QUOTE' }, message: {} },
+  '120363040000000003@g.us',
+  {}
+);
+assert.strictEqual(noQuoteAbsentChat, null, 'onlyById não deve poluir fallback sem citação do chat');
+
+// Citando exatamente o ID que chegou como Message absent from node
+const quotedAbsent = findViewOnce(
+  { key: { remoteJid: '120363040000000003@g.us', id: 'CMD_ABSENT' }, message: {} },
+  '120363040000000003@g.us',
+  {
+    stanzaId: 'ABSENT_1',
+    quotedMessage: { viewOnceMessageV2: { message: { imageMessage: { mimetype: 'image/jpeg' } } } }
+  }
+);
+assert.strictEqual(quotedAbsent?.missingKey, true);
+assert.strictEqual(quotedAbsent?.unavailable, true, 'Citar ID registrado como absent_node deve sinalizar unavailable');
+assert.strictEqual(quotedAbsent?.reason, 'absent_node');
+
+// View-once recebida sem mediaKey não entra no cache como válida e marca unavailable
+const emptyKeySaved = recordIncomingViewOnce({
+  key: { remoteJid: '120363040000000004@g.us', id: 'EMPTY_KEY_VO_1' },
+  message: { viewOnceMessageV2: { message: { imageMessage: { mimetype: 'image/jpeg' } } } }
+});
+assert.strictEqual(emptyKeySaved, false, 'View-once sem mediaKey não deve ser considerada válida');
+const foundEmptyKey = findViewOnce(
+  { key: { remoteJid: '120363040000000004@g.us', id: 'CMD_EMPTY_KEY' }, message: {} },
+  '120363040000000004@g.us',
+  { stanzaId: 'EMPTY_KEY_VO_1' }
+);
+assert.strictEqual(foundEmptyKey?.missingKey, true);
+assert.strictEqual(foundEmptyKey?.unavailable, true);
+assert.strictEqual(foundEmptyKey?.reason, 'empty_key');
+
+// collectChatKeys em PV com fromMe=true não deve misturar senderPn do próprio bot
+const fromMeKeys = collectChatKeys({
+  key: {
+    remoteJid: '270849747734673@lid',
+    fromMe: true,
+    senderPn: '557181756869@s.whatsapp.net',
+    remoteJidAlt: '5511999999999@s.whatsapp.net'
+  }
+});
+assert(fromMeKeys.includes('270849747734673@lid'));
+assert(fromMeKeys.includes('5511999999999@s.whatsapp.net'));
+assert(!fromMeKeys.includes('557181756869@s.whatsapp.net'), 'fromMe=true não pode associar senderPn do bot ao chat de outro contato');
 
 // Garante limpeza de arquivo inexistente se fs falhar e verifica se temp anterior não vazou
 assert.strictEqual(typeof fs.existsSync, 'function');

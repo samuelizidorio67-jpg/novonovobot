@@ -10,7 +10,7 @@ import { initSqlite } from './src/database/sqlite.js';
 import { ensureDataDir, SESSION_DIR, IS_PERSISTENT, DATA_DIR } from './src/config/paths.js';
 import { criarCacheDeTentativas, instalarFiltroDeRuidoDeSessao, criarRegistradorDeFalhas, resolverVersaoWaWeb } from './src/utils/sessionTools.js';
 import { ensureLatestYtDlp } from './src/utils/helpers.js';
-import { recordIncomingViewOnce, recordUnavailableViewOnce } from './src/utils/viewOnceManager.js';
+import { recordIncomingViewOnce, recordUnavailableViewOnce, isAbsentContentStub } from './src/utils/viewOnceManager.js';
 import { handleMessages } from './src/messageHandler.js';
 import { startReminderScheduler } from './src/commands/seiha/lembrete.js';
 import queueManager from './src/queue/QueueManager.js';
@@ -184,16 +184,24 @@ async function startBot() {
       for (const msg of m.messages) {
         guardarMensagem(msg.key, msg.message);
 
-        // Sem conteúdo: pode ser view_once indisponível para dispositivo conectado ou Bad MAC.
+        // Sem conteúdo: pode ser view_once indisponível para dispositivo conectado, stub sem nó ou Bad MAC.
         if (!msg.message) {
           if (msg.key?.isViewOnce) {
-            recordUnavailableViewOnce(msg);
-            console.warn(`⚠️ [ver] Mídia de visualização única indisponível para o dispositivo conectado (${msg.key.remoteJid}).`);
+            recordUnavailableViewOnce(msg, null, { reason: 'view_once' });
+            console.warn(`⚠️ [ver] Mídia de visualização única indisponível para o dispositivo conectado (chat=${msg.key.remoteJid}, id=${msg.key.id}).`);
+            continue;
+          }
+          if (isAbsentContentStub(msg)) {
+            recordUnavailableViewOnce(msg, null, { onlyById: true, reason: 'absent_node' });
+            console.warn(`⚠️ [ver] Mensagem recebida sem conteúdo do WhatsApp (Message absent from node | chat=${msg.key.remoteJid}, id=${msg.key.id}).`);
             continue;
           }
           registrarFalhaDeDescriptografia(msg.key);
           continue;
         }
+
+        // Registra visualização única imediatamente antes de qualquer resolução assíncrona no handleMessages
+        recordIncomingViewOnce(msg);
 
         try {
           await handleMessages(sock, msg);

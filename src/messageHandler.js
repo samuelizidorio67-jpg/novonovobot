@@ -54,7 +54,7 @@ import { handleMinigamesCommands } from './commands/minigames.js';
 import { handleRpgSystemCommands } from './commands/rpg_system.js';
 import { handleGroupReputationCommands } from './commands/group_reputation.js';
 
-import queueManager from './queue/QueueManager.js';
+import queueManager, { isBadRequestError } from './queue/QueueManager.js';
 import { handleQueueStatsCommand } from './commands/admin_extra/queueStats.js';
 
 // Módulos do Sistema de Interação Inteligente
@@ -126,16 +126,21 @@ export async function handleMessages(rawSock, msg) {
 
   // Extrair JID de telefone real para WhatsApp Business / PV (@s.whatsapp.net ou @c.us)
   if (!isGroup) {
-    const candidates = [
-      rawFrom,
-      msg.key?.participant,
-      msg.key?.senderPn,
-      msg.key?.participantPn,
-      msg.key?.remoteJidAlt,
-      msg.key?.participantAlt,
-      msg.message?.extendedTextMessage?.contextInfo?.participant,
-      msg.message?.extendedTextMessage?.contextInfo?.remoteJid
-    ];
+    // Nunca usar contextInfo.participant/remoteJid aqui: pertencem à mensagem citada, não ao chat atual.
+    // Quando fromMe === true, senderPn/participantPn são do próprio bot, não do destinatário da conversa.
+    const candidates = msg.key?.fromMe
+      ? [
+          rawFrom,
+          msg.key?.remoteJidAlt
+        ]
+      : [
+          rawFrom,
+          msg.key?.participant,
+          msg.key?.senderPn,
+          msg.key?.participantPn,
+          msg.key?.remoteJidAlt,
+          msg.key?.participantAlt
+        ];
     let foundReal = null;
     for (const cand of candidates) {
       if (cand && typeof cand === 'string' && (cand.endsWith('@s.whatsapp.net') || cand.endsWith('@c.us'))) {
@@ -145,7 +150,7 @@ export async function handleMessages(rawSock, msg) {
     }
     if (foundReal) {
       from = foundReal;
-      sender = foundReal;
+      if (!msg.key?.fromMe) sender = foundReal;
     } else if (rawFrom.endsWith('@lid') && rawSock.executeUSyncQuery) {
       try {
         const usync = new USyncQuery()
@@ -156,12 +161,12 @@ export async function handleMessages(rawSock, msg) {
           const item = res.list[0];
           if (item?.id && (item.id.endsWith('@s.whatsapp.net') || item.id.endsWith('@c.us'))) {
             from = jidNormalizedUser(item.id);
-            sender = from;
+            if (!msg.key?.fromMe) sender = from;
           } else if (item?.phone) {
             const cleanPhone = String(item.phone).replace(/[^0-9]/g, '');
             if (cleanPhone) {
               from = `${cleanPhone}@s.whatsapp.net`;
-              sender = from;
+              if (!msg.key?.fromMe) sender = from;
             }
           }
         }
@@ -172,8 +177,28 @@ export async function handleMessages(rawSock, msg) {
 
     if (!from || from.endsWith('@lid')) {
       from = jidNormalizedUser(rawFrom);
+    }
+    if (msg.key?.fromMe) {
+      sender = msg.key?.senderPn ? jidNormalizedUser(msg.key.senderPn) : from;
+    } else {
       sender = jidNormalizedUser(sender);
     }
+
+    // Registra aliases do chat privado (@lid <-> @s.whatsapp.net) para fallback imediato em caso de bad-request
+    queueManager.registerChatAliases(
+      msg.key?.fromMe
+        ? [rawFrom, from, msg.key?.remoteJidAlt]
+        : [
+            rawFrom,
+            from,
+            msg.key?.remoteJidAlt,
+            msg.key?.senderPn,
+            msg.key?.senderLid,
+            msg.key?.participantPn,
+            msg.key?.participantLid,
+            msg.key?.participantAlt
+          ]
+    );
   } else {
     sender = jidNormalizedUser(sender);
   }
@@ -522,10 +547,16 @@ export async function handleMessages(rawSock, msg) {
 
   } catch (error) {
     console.error(`Erro ao executar o comando /${command}:`, error);
+    // Se o próprio envio falhou com 400 bad-request após esgotar os fallbacks, não reenvia em loop
+    if (isBadRequestError(error)) {
+      return;
+    }
     try {
       await sock.sendMessage(from, { text: erroInterno(command) }, { quoted: msg });
-    } catch (_) {
-      await sock.sendMessage(from, { text: erroInterno(command) }).catch(() => {});
+    } catch (sendErr) {
+      if (!isBadRequestError(sendErr)) {
+        await sock.sendMessage(from, { text: erroInterno(command) }).catch(() => {});
+      }
     }
   }
 }

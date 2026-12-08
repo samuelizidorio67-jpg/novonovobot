@@ -86,14 +86,16 @@ export function collectChatKeys(msg, resolvedFrom = null) {
   const rawCandidates = [resolvedFrom, rawRemote];
 
   if (!isGroup) {
-    rawCandidates.push(
-      msg?.key?.senderPn,
-      msg?.key?.participantPn,
-      msg?.key?.remoteJidAlt,
-      msg?.key?.participantAlt,
-      msg?.key?.senderLid,
-      msg?.key?.participantLid
-    );
+    rawCandidates.push(msg?.key?.remoteJidAlt);
+    if (!msg?.key?.fromMe) {
+      rawCandidates.push(
+        msg?.key?.senderPn,
+        msg?.key?.participantPn,
+        msg?.key?.participantAlt,
+        msg?.key?.senderLid,
+        msg?.key?.participantLid
+      );
+    }
   }
 
   const out = [];
@@ -224,27 +226,42 @@ export function extractViewOnce(messageObj, { allowUnwrappedMedia = false } = {}
 }
 
 /**
- * Registra que uma visualização única chegou como indisponível (<unavailable type="view_once"/>)
+ * Verifica se a mensagem chegou sem conteúdo por ausência no nó (ex: <unavailable type="view_once_unavailable_fanout"/>)
  */
-export function recordUnavailableViewOnce(msg, resolvedFrom = null) {
+export function isAbsentContentStub(msg) {
+  if (!msg || msg.message) return false;
+  if (msg.key?.isViewOnce) return true;
+  const params = msg.messageStubParameters;
+  if (Array.isArray(params)) {
+    return params.some((p) => typeof p === 'string' && /message absent from node/i.test(p));
+  }
+  return false;
+}
+
+/**
+ * Registra que uma visualização única chegou como indisponível (<unavailable type="view_once"/> ou sem mediaKey)
+ */
+export function recordUnavailableViewOnce(msg, resolvedFrom = null, { onlyById = false, reason = 'view_once' } = {}) {
   const id = msg?.key?.id;
   if (!id) return;
   const now = Date.now();
 
-  unavailableViewOnceIds.set(id, { id, timestamp: now });
+  unavailableViewOnceIds.set(id, { id, timestamp: now, reason });
   if (unavailableViewOnceIds.size > MAX_UNAVAILABLE_SIZE) {
     const oldestKey = unavailableViewOnceIds.keys().next().value;
     unavailableViewOnceIds.delete(oldestKey);
   }
 
-  for (const key of collectChatKeys(msg, resolvedFrom)) {
-    lastUnavailableByChat.set(key, { id, timestamp: now });
+  if (!onlyById) {
+    for (const key of collectChatKeys(msg, resolvedFrom)) {
+      lastUnavailableByChat.set(key, { id, timestamp: now, reason });
+    }
   }
 }
 
 /**
  * Registra uma mensagem que chegou no WhatsApp no cache de View Once.
- * Retorna true se era visualização única e foi registrada.
+ * Retorna true se era visualização única com mediaKey válida e foi registrada.
  */
 export function recordIncomingViewOnce(msg, resolvedFrom = null) {
   if (!msg?.message || !msg?.key?.id) return false;
@@ -257,12 +274,28 @@ export function recordIncomingViewOnce(msg, resolvedFrom = null) {
   const from = chatKeys[0] || msg.key.remoteJid;
   const sender = msg.key.participant || msg.key.remoteJid;
 
-  // Garante que o mediaKey seja mantido como Buffer intacto
-  if (vo.content.mediaKey) {
-    vo.content.mediaKey = toBuffer(vo.content.mediaKey) || vo.content.mediaKey;
+  // Se já existe entrada válida no cache para este ID, apenas atualiza aliases de chat sem sobrescrever
+  if (!hasValidMediaKey(vo.content?.mediaKey)) {
+    if (viewOnceCache.has(id)) {
+      for (const key of chatKeys) {
+        lastViewOnceByChat.set(key, id);
+      }
+      return true;
+    }
+
+    const alreadyMarked = unavailableViewOnceIds.get(id)?.reason === 'empty_key';
+    recordUnavailableViewOnce(msg, resolvedFrom, { onlyById: false, reason: 'empty_key' });
+    if (!alreadyMarked) {
+      console.warn(`⚠️ [ver] Mídia de visualização única chegou sem mediaKey (chat=${from}, id=${id}, tipo=${vo.mediaType}).`);
+    }
+    return false;
   }
 
+  // Garante que o mediaKey seja mantido como Buffer intacto
+  vo.content.mediaKey = toBuffer(vo.content.mediaKey) || vo.content.mediaKey;
+
   const now = Date.now();
+  const alreadyCached = viewOnceCache.has(id);
   unavailableViewOnceIds.delete(id);
 
   viewOnceCache.set(id, {
@@ -289,6 +322,10 @@ export function recordIncomingViewOnce(msg, resolvedFrom = null) {
   if (viewOnceCache.size > MAX_CACHE_SIZE) {
     const oldestKey = viewOnceCache.keys().next().value;
     viewOnceCache.delete(oldestKey);
+  }
+
+  if (!alreadyCached) {
+    console.log(`👁️ [ver] Mídia de visualização única salva no cache (chat=${from}, id=${id}, tipo=${vo.mediaType}).`);
   }
 
   return true;
@@ -330,9 +367,11 @@ export function findViewOnce(msg, chatKeysOrFrom, contextInfo) {
         };
       }
       // Citou explicitamente uma view-once mas veio sem mediaKey: não vazar mídia antiga do chat
+      const unavailInfo = stanzaId ? unavailableViewOnceIds.get(stanzaId) : null;
       return {
         missingKey: true,
-        unavailable: Boolean(stanzaId && unavailableViewOnceIds.has(stanzaId)),
+        unavailable: Boolean(unavailInfo),
+        reason: unavailInfo?.reason || 'quoted_no_key',
         id: stanzaId
       };
     }
@@ -355,12 +394,26 @@ export function findViewOnce(msg, chatKeysOrFrom, contextInfo) {
 
   // 2.5 Se citou uma mensagem marcada como unavailable pelo WhatsApp
   if (stanzaId && unavailableViewOnceIds.has(stanzaId)) {
-    return { missingKey: true, unavailable: true, id: stanzaId };
+    const unavailInfo = unavailableViewOnceIds.get(stanzaId);
+    return {
+      missingKey: true,
+      unavailable: true,
+      reason: unavailInfo?.reason || 'view_once',
+      id: stanzaId
+    };
   }
 
   // 3. Se a própria mensagem for uma visualização única (ex: /ver na legenda)
   const directVO = extractViewOnce(msg?.message);
   if (directVO) {
+    if (!hasValidMediaKey(directVO.content?.mediaKey)) {
+      return {
+        missingKey: true,
+        unavailable: true,
+        reason: 'direct_empty_key',
+        id: msg?.key?.id
+      };
+    }
     const baseFrom = Array.isArray(chatKeysOrFrom) ? chatKeysOrFrom[0] : chatKeysOrFrom;
     return {
       id: msg?.key?.id,
@@ -412,7 +465,12 @@ export function findViewOnce(msg, chatKeysOrFrom, contextInfo) {
     }
 
     if (bestUnavail && (!bestCached || bestUnavail.timestamp > bestCached.timestamp)) {
-      return { missingKey: true, unavailable: true, id: bestUnavail.id };
+      return {
+        missingKey: true,
+        unavailable: true,
+        reason: bestUnavail.reason || 'view_once',
+        id: bestUnavail.id
+      };
     }
 
     if (bestCached) {

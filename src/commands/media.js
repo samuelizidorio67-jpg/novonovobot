@@ -707,10 +707,11 @@ export async function handleMediaCommands(sock, msg, command, args, sender, reso
       const voData = findViewOnce(msg, [from, msg?.key?.remoteJid], contextInfo);
 
       if (voData?.missingKey) {
+        console.warn(`⚠️ [ver] Sem mediaKey para revelar (chat=${from}, stanzaId=${contextInfo?.stanzaId || 'nenhum'}, unavailable=${Boolean(voData.unavailable)}, reason=${voData.reason || 'unknown'}).`);
         if (voData.unavailable) {
-          return reply(aviso('O WhatsApp não entregou essa mídia de visualização única para o dispositivo conectado do bot (unavailable). Aguarde alguns segundos ou peça para reenviarem.'));
+          return reply(aviso('O WhatsApp não entregou essa mídia de visualização única para o dispositivo conectado do bot (unavailable). Por restrição atual do WhatsApp em dispositivos Web/conectados, ela só pode ser aberta no celular principal.'));
         }
-        return reply(aviso('O WhatsApp não forneceu a chave de descriptografia para esta mídia (provavelmente enviada antes do bot ligar ou já expirada). Peça para reenviarem.'));
+        return reply(aviso('O WhatsApp não forneceu a chave de descriptografia para esta mídia. Hoje o WhatsApp bloqueia o envio de mídias de visualização única para dispositivos conectados (ou ela foi enviada antes do bot ligar / já expirou).'));
       }
 
       if (!voData || !voData.content) {

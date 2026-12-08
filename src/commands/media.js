@@ -2,7 +2,7 @@ import { Sticker, StickerTypes } from 'wa-sticker-formatter';
 import { getDatabase } from '../database.js';
 import { downloadWhatsAppMedia, downloadYoutubeAudio, downloadYoutubeVideo, downloadTiktokVideo, downloadTiktokAudio, downloadInstagramVideo, downloadInstagramAudio } from '../utils/helpers.js';
 import { checkIfOwner, isAuthorizedForVer, isPhoneJid, resolveSenderCandidates } from './admin.js';
-import { findViewOnce, downloadViewOnceFile, extractContextInfo, extractViewOnce, unwrapMessageContent } from '../utils/viewOnceManager.js';
+import { findViewOnce, downloadViewOnceFile, extractContextInfo, extractViewOnce, unwrapMessageContent, getMessageTrace } from '../utils/viewOnceManager.js';
 import { installAudioStickerProto, sendAudioSticker, unwrapAudioStickerMessage } from '../utils/audioStickerProto.js';
 import { probeMediaInfo, extractOggOpusAudio, convertVideoToSoundStickerWebp, convertImageToSoundStickerWebp } from '../utils/audioStickerMedia.js';
 import { aviso, erro, uso } from '../config/messages.js';
@@ -707,7 +707,14 @@ export async function handleMediaCommands(sock, msg, command, args, sender, reso
       const voData = findViewOnce(msg, [from, msg?.key?.remoteJid], contextInfo);
 
       if (voData?.missingKey) {
-        console.warn(`⚠️ [ver] Sem mediaKey para revelar (chat=${from}, stanzaId=${contextInfo?.stanzaId || 'nenhum'}, unavailable=${Boolean(voData.unavailable)}, reason=${voData.reason || 'unknown'}).`);
+        const trace = getMessageTrace(contextInfo?.stanzaId);
+        const quotedKeys = contextInfo?.quotedMessage && typeof contextInfo.quotedMessage === 'object'
+          ? Object.keys(contextInfo.quotedMessage).join(',')
+          : 'none';
+        const traceStr = trace
+          ? `rawTags=${(trace.rawTags || []).join(',') || 'none'}, upsertKeys=${(trace.upsertKeys || []).join(',') || 'none'}, stub=${trace.stubType ?? 'none'}, stubParams=${JSON.stringify(trace.stubParams || [])}`
+          : 'sem_rastro_no_socket';
+        console.warn(`⚠️ [ver] Sem mediaKey para revelar (chat=${from}, stanzaId=${contextInfo?.stanzaId || 'nenhum'}, unavailable=${Boolean(voData.unavailable)}, reason=${voData.reason || 'unknown'}, quotedKeys=${quotedKeys}, ${traceStr}).`);
         if (voData.unavailable) {
           return reply(aviso('O WhatsApp não entregou essa mídia de visualização única para o dispositivo conectado do bot (unavailable). Por restrição atual do WhatsApp em dispositivos Web/conectados, ela só pode ser aberta no celular principal.'));
         }

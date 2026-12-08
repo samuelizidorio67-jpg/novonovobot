@@ -6,6 +6,9 @@ import {
   findViewOnce,
   recordIncomingViewOnce,
   recordUnavailableViewOnce,
+  recordRawMessageNode,
+  recordUpsertTrace,
+  getMessageTrace,
   isAbsentContentStub,
   collectChatKeys,
   downloadViewOnceFile,
@@ -382,6 +385,92 @@ const fromMeKeys = collectChatKeys({
 assert(fromMeKeys.includes('270849747734673@lid'));
 assert(fromMeKeys.includes('5511999999999@s.whatsapp.net'));
 assert(!fromMeKeys.includes('557181756869@s.whatsapp.net'), 'fromMe=true não pode associar senderPn do bot ao chat de outro contato');
+
+// 15. Captura imediata de <unavailable> no CB:message bruto (antes do delay/PDO do Baileys)
+recordRawMessageNode({
+  tag: 'message',
+  attrs: {
+    id: 'RAW_UNAVAIL_1',
+    from: '120363433026014032@g.us',
+    participant: '270849747734673@lid'
+  },
+  content: [
+    { tag: 'unavailable', attrs: { type: 'view_once_unavailable_fanout' } }
+  ]
+});
+const rawTrace = getMessageTrace('RAW_UNAVAIL_1');
+assert(rawTrace && rawTrace.rawTags.includes('unavailable:view_once_unavailable_fanout'), 'Deve registrar rawTags do CB:message');
+const foundRawUnavail = findViewOnce(
+  { key: { remoteJid: '120363433026014032@g.us', id: 'CMD_RAW_1' }, message: {} },
+  '120363433026014032@g.us',
+  {
+    stanzaId: 'RAW_UNAVAIL_1',
+    quotedMessage: { viewOnceMessageV2: { message: { imageMessage: { mimetype: 'image/jpeg' } } } }
+  }
+);
+assert.strictEqual(foundRawUnavail?.missingKey, true);
+assert.strictEqual(foundRawUnavail?.unavailable, true, 'Deve marcar unavailable imediatamente a partir do CB:message');
+assert.strictEqual(foundRawUnavail?.reason, 'raw_unavailable:view_once_unavailable_fanout');
+
+// 16. Wrapper novo/desconhecido do WhatsApp capturado recursivamente + proteção contra contextInfo
+const futureWrappedVO = {
+  futureproofMessage: {
+    message: {
+      viewOnceMessageV3: {
+        message: {
+          imageMessage: {
+            url: 'https://mmg.whatsapp.net/v3',
+            mediaKey: Buffer.alloc(32, 7),
+            directPath: '/v/t62.7118-24/v3'
+          }
+        }
+      }
+    }
+  }
+};
+const extractedFuture = extractViewOnce(futureWrappedVO);
+assert(extractedFuture !== null && extractedFuture.mediaType === 'image', 'Deve extrair viewOnce mesmo em wrapper futuro desconhecido');
+
+// Mensagem comum de texto citando imagem NÃO pode ser tratada como viewOnce pela busca recursiva
+const plainTextQuotingMedia = {
+  extendedTextMessage: {
+    text: 'oi',
+    contextInfo: {
+      quotedMessage: {
+        viewOnceMessageV2: {
+          message: { imageMessage: { url: 'https://mmg.whatsapp.net/x', mediaKey: Buffer.alloc(32, 8) } }
+        }
+      }
+    }
+  }
+};
+assert.strictEqual(extractViewOnce(plainTextQuotingMedia), null, 'Busca recursiva nunca pode descer em contextInfo/quotedMessage');
+
+// Recuperação via rawMessageStore quando mensagem original veio em wrapper sem flag viewOnce conhecida
+recordUpsertTrace({
+  key: { remoteJid: '120363433026014032@g.us', id: 'UNKNOWN_WRAPPER_1', participant: '270849747734673@lid' },
+  message: {
+    someNewEnvelope: {
+      innerPayload: {
+        imageMessage: {
+          url: 'https://mmg.whatsapp.net/recovered',
+          mediaKey: Buffer.alloc(32, 4),
+          directPath: '/v/t62.7118-24/recovered'
+        }
+      }
+    }
+  }
+});
+const recoveredFromStore = findViewOnce(
+  { key: { remoteJid: '120363433026014032@g.us', id: 'CMD_RECOVER_1' }, message: {} },
+  '120363433026014032@g.us',
+  {
+    stanzaId: 'UNKNOWN_WRAPPER_1',
+    quotedMessage: { viewOnceMessageV2: { message: { imageMessage: { mimetype: 'image/jpeg' } } } }
+  }
+);
+assert(recoveredFromStore && !recoveredFromStore.missingKey, 'Deve recuperar mídia com mediaKey válida do rawMessageStore');
+assert.strictEqual(recoveredFromStore.content.url, 'https://mmg.whatsapp.net/recovered');
 
 // Garante limpeza de arquivo inexistente se fs falhar e verifica se temp anterior não vazou
 assert.strictEqual(typeof fs.existsSync, 'function');

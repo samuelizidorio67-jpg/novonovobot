@@ -15,8 +15,13 @@ const lastViewOnceByChat = new Map();
 const unavailableViewOnceIds = new Map();
 const lastUnavailableByChat = new Map();
 
+// Guarda mensagens recentes e rastro leve por ID para diagnóstico e recuperação de wrappers novos
+const rawMessageStore = new Map();
+const messageTraceById = new Map();
+
 const MAX_CACHE_SIZE = 150;
 const MAX_UNAVAILABLE_SIZE = 150;
+const MAX_RAW_STORE_SIZE = 300;
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 horas
 const UNAVAILABLE_TTL_MS = 15 * 60 * 1000; // 15 minutos
 
@@ -222,7 +227,136 @@ export function extractViewOnce(messageObj, { allowUnwrappedMedia = false } = {}
     }
   }
 
+  // Fallback recursivo para wrappers novos/desconhecidos do WhatsApp (até profundidade 10)
+  return findMediaRecursive(messageObj, { requireViewOnce: !allowUnwrappedMedia, allowDocument: !allowUnwrappedMedia });
+}
+
+const MEDIA_PROP_MAP = {
+  imageMessage: ['image', 'image'],
+  videoMessage: ['video', 'video'],
+  ptvMessage: ['video', 'ptv'],
+  audioMessage: ['audio', 'audio'],
+  documentMessage: ['document', 'document']
+};
+
+/**
+ * Busca recursivamente uma mídia dentro de qualquer árvore de wrappers do WhatsApp.
+ * Quando requireViewOnce=true, exige que tenha passado por chave viewOnce* ou que media.viewOnce seja true.
+ */
+export function findMediaRecursive(obj, { requireViewOnce = false, requireValidKey = false, allowDocument = true } = {}, depth = 0, insideViewOnce = false, seen = new Set()) {
+  if (!obj || typeof obj !== 'object' || depth > 10 || seen.has(obj)) return null;
+  if (Buffer.isBuffer(obj) || ArrayBuffer.isView(obj)) return null;
+  seen.add(obj);
+
+  for (const [key, val] of Object.entries(obj)) {
+    if (!val || typeof val !== 'object') continue;
+
+    if (MEDIA_PROP_MAP[key]) {
+      if (key === 'documentMessage' && !allowDocument) continue;
+      const [mediaType, hkdfType] = MEDIA_PROP_MAP[key];
+      const isVO = insideViewOnce || Boolean(val.viewOnce);
+      if (requireViewOnce && !isVO) continue;
+      if (requireValidKey && !hasValidMediaKey(val.mediaKey)) continue;
+      return { mediaType, hkdfType, content: val };
+    }
+
+    // Não desce em contextInfo/quotedMessage ao inspecionar a mensagem principal
+    if (key === 'contextInfo' || key === 'quotedMessage') continue;
+
+    const childVO = insideViewOnce || /viewOnce/i.test(key);
+    const found = findMediaRecursive(val, { requireViewOnce, requireValidKey, allowDocument }, depth + 1, childVO, seen);
+    if (found) return found;
+  }
+
   return null;
+}
+
+function upsertTrace(id, patch) {
+  if (!id) return;
+  const prev = messageTraceById.get(id) || { id, timestamp: Date.now() };
+  messageTraceById.set(id, { ...prev, ...patch, timestamp: Date.now() });
+  if (messageTraceById.size > MAX_RAW_STORE_SIZE) {
+    messageTraceById.delete(messageTraceById.keys().next().value);
+  }
+}
+
+/**
+ * Inspeciona o pacote binário bruto (CB:message) antes do delay/requestPlaceholderResend do Baileys.
+ * Detecta <unavailable> imediatamente e registra rastro leve por ID.
+ */
+export function recordRawMessageNode(node) {
+  const id = node?.attrs?.id;
+  if (!id) return;
+
+  const chat = node?.attrs?.from || '';
+  const participant = node?.attrs?.participant;
+  const children = Array.isArray(node?.content) ? node.content : [];
+  const rawTags = [];
+  let unavailableChild = null;
+
+  for (const child of children) {
+    if (!child || typeof child !== 'object' || !child.tag) continue;
+    const typeAttr = child.attrs?.type ? `:${child.attrs.type}` : '';
+    const mediaAttr = child.attrs?.mediatype ? `(${child.attrs.mediatype})` : '';
+    rawTags.push(`${child.tag}${typeAttr}${mediaAttr}`);
+    if (child.tag === 'unavailable') {
+      unavailableChild = child;
+    }
+  }
+
+  upsertTrace(id, {
+    chat,
+    rawTags,
+    unavailableType: unavailableChild ? (unavailableChild.attrs?.type || 'unknown') : undefined
+  });
+
+  if (unavailableChild) {
+    const unavailType = unavailableChild.attrs?.type || 'unknown';
+    const isExplicitViewOnce = /view_once/i.test(unavailType);
+    recordUnavailableViewOnce(
+      { key: { id, remoteJid: chat, participant, isViewOnce: isExplicitViewOnce } },
+      null,
+      { onlyById: !isExplicitViewOnce, reason: `raw_unavailable:${unavailType}` }
+    );
+    console.warn(`⚠️ [ver-raw] Pacote <unavailable> recebido do WhatsApp (chat=${chat}, id=${id}, type=${unavailType}, tags=${rawTags.join(',') || 'none'}).`);
+  }
+}
+
+/**
+ * Registra metadados e conteúdo bruto de qualquer mensagem que chegou em messages.upsert
+ * para diagnóstico do /ver e recuperação de wrappers novos.
+ */
+export function recordUpsertTrace(msg) {
+  const id = msg?.key?.id;
+  if (!id) return;
+
+  if (msg.message && typeof msg.message === 'object') {
+    rawMessageStore.set(id, {
+      id,
+      key: msg.key,
+      message: msg.message,
+      timestamp: Date.now()
+    });
+    if (rawMessageStore.size > MAX_RAW_STORE_SIZE) {
+      rawMessageStore.delete(rawMessageStore.keys().next().value);
+    }
+
+    upsertTrace(id, {
+      chat: msg.key.remoteJid,
+      upsertKeys: Object.keys(msg.message)
+    });
+  } else {
+    upsertTrace(id, {
+      chat: msg.key?.remoteJid,
+      stubType: msg.messageStubType,
+      stubParams: Array.isArray(msg.messageStubParameters) ? msg.messageStubParameters : undefined
+    });
+  }
+}
+
+export function getMessageTrace(id) {
+  if (!id) return null;
+  return messageTraceById.get(id) || null;
 }
 
 /**
@@ -344,6 +478,25 @@ export function findViewOnce(msg, chatKeysOrFrom, contextInfo) {
   // 1. Tenta pelo ID da mensagem citada no cache
   if (stanzaId && viewOnceCache.has(stanzaId)) {
     return viewOnceCache.get(stanzaId);
+  }
+
+  // 1.5 Fallback: se a mensagem original chegou em messages.upsert com wrapper novo/desconhecido
+  if (stanzaId && rawMessageStore.has(stanzaId)) {
+    const stored = rawMessageStore.get(stanzaId);
+    const recovered = findMediaRecursive(stored.message, { requireViewOnce: false, requireValidKey: true, allowDocument: true });
+    if (recovered && recovered.content) {
+      const baseFrom = Array.isArray(chatKeysOrFrom) ? chatKeysOrFrom[0] : chatKeysOrFrom;
+      return {
+        id: stanzaId,
+        from: baseFrom || stored.key?.remoteJid,
+        sender: stored.key?.participant || stored.key?.remoteJid,
+        mediaType: recovered.mediaType,
+        hkdfType: recovered.hkdfType,
+        content: recovered.content,
+        key: stored.key,
+        rawMessage: stored.message
+      };
+    }
   }
 
   // 2. Tenta extrair diretamente do quotedMessage recebido

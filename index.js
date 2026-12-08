@@ -10,7 +10,7 @@ import { initSqlite } from './src/database/sqlite.js';
 import { ensureDataDir, SESSION_DIR, IS_PERSISTENT, DATA_DIR } from './src/config/paths.js';
 import { criarCacheDeTentativas, instalarFiltroDeRuidoDeSessao, criarRegistradorDeFalhas, resolverVersaoWaWeb } from './src/utils/sessionTools.js';
 import { ensureLatestYtDlp } from './src/utils/helpers.js';
-import { recordIncomingViewOnce, recordUnavailableViewOnce, isAbsentContentStub } from './src/utils/viewOnceManager.js';
+import { recordIncomingViewOnce, recordUnavailableViewOnce, isAbsentContentStub, recordRawMessageNode, recordUpsertTrace } from './src/utils/viewOnceManager.js';
 import { handleMessages } from './src/messageHandler.js';
 import { startReminderScheduler } from './src/commands/seiha/lembrete.js';
 import queueManager from './src/queue/QueueManager.js';
@@ -120,6 +120,15 @@ async function startBot() {
 
   const sock = queueManager.wrapSocket(rawSock);
 
+  // Inspeciona pacotes brutos de mensagem (somente leitura) para detectar <unavailable> antes do delay/PDO do Baileys
+  if (rawSock?.ws?.on) {
+    rawSock.ws.on('CB:message', (node) => {
+      try {
+        recordRawMessageNode(node);
+      } catch (_) {}
+    });
+  }
+
   // Atualiza as credenciais sempre que houver mudança (ex: conexão estabelecida)
   sock.ev.on('creds.update', saveCreds);
 
@@ -183,6 +192,7 @@ async function startBot() {
     if (m.type === 'notify' || m.type === 'append') {
       for (const msg of m.messages) {
         guardarMensagem(msg.key, msg.message);
+        recordUpsertTrace(msg);
 
         // Sem conteúdo: pode ser view_once indisponível para dispositivo conectado, stub sem nó ou Bad MAC.
         if (!msg.message) {
@@ -216,7 +226,9 @@ async function startBot() {
   sock.ev.on('messages.update', (updates) => {
     for (const item of updates || []) {
       if (item?.update?.message && item?.key) {
-        recordIncomingViewOnce({ key: item.key, message: item.update.message });
+        const updatedMsg = { key: item.key, message: item.update.message };
+        recordUpsertTrace(updatedMsg);
+        recordIncomingViewOnce(updatedMsg);
       }
     }
   });

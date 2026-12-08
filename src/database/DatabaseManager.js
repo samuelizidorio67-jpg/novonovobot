@@ -1118,6 +1118,41 @@ class DatabaseManager {
     return next;
   }
 
+  async removeWarn(groupJid, userJid, amount = 1) {
+    const key = `${groupJid}_${userJid}`;
+    const current = this.memoryStore.warns[key] || 0;
+    if (current <= 0) return 0;
+
+    const dec = Math.max(1, Number(amount) || 1);
+    const next = Math.max(0, current - dec);
+
+    if (next === 0) {
+      await this.resetWarns(groupJid, userJid);
+      return 0;
+    }
+
+    this.memoryStore.warns[key] = next;
+
+    try {
+      if (this.isPg) {
+        await this.pgClient.query(
+          'INSERT INTO warns (group_jid, user_jid, count) VALUES ($1, $2, $3) ON CONFLICT (group_jid, user_jid) DO UPDATE SET count = $3',
+          [groupJid, userJid, next]
+        );
+      } else if (this.dbInstance) {
+        this.dbInstance.run(
+          'INSERT OR REPLACE INTO warns (group_jid, user_jid, count) VALUES (?, ?, ?)',
+          [groupJid, userJid, next]
+        );
+        this.persistSqliteFile();
+      }
+    } catch (err) {
+      this.logErr(`Erro ao remover warn para ${userJid}:`, err);
+    }
+
+    return next;
+  }
+
   async resetWarns(groupJid, userJid) {
     const key = `${groupJid}_${userJid}`;
     delete this.memoryStore.warns[key];

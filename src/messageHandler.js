@@ -28,6 +28,7 @@ import { handleAntispamCommand } from './commands/admin_extra/antispam.js';
 import { handleBoasvindasCommand } from './commands/admin_extra/boasvindas.js';
 import { handleRegrasCommand } from './commands/admin_extra/regras.js';
 import { handleWarnCommand } from './commands/admin_extra/warn.js';
+import { handleUnwarnCommand } from './commands/admin_extra/unwarn.js';
 import { handleWarningsCommand } from './commands/admin_extra/warnings.js';
 
 import { handleShipCommand } from './commands/fun/ship.js';
@@ -509,6 +510,8 @@ export async function handleMessages(rawSock, msg) {
     else if (command === 'boasvindas') await handleBoasvindasCommand(sock, msg, args, sender);
     else if (command === 'regras') await handleRegrasCommand(sock, msg, args, sender);
     else if (command === 'warn') await handleWarnCommand(sock, msg, args, sender, mentioned);
+    else if (['unwarn', 'delwarn'].includes(command)) await handleUnwarnCommand(sock, msg, args, sender, mentioned);
+    else if (['resetwarn', 'resetwarns', 'clearwarns'].includes(command)) await handleUnwarnCommand(sock, msg, args, sender, mentioned, { resetAllByDefault: true });
     else if (command === 'warnings') await handleWarningsCommand(sock, msg, args, sender, mentioned);
     // 🎮 Diversão
     else if (command === 'ship') await handleShipCommand(sock, msg, args, sender, mentioned);

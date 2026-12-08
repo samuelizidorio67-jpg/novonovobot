@@ -152,6 +152,7 @@ export const CATEGORIAS = [
       ['boasvindas <on|off>', 'Avisar quando alguém entrar'],
       ['regras', 'Ver ou definir as regras do grupo'],
       ['warn @pessoa', 'Aplicar uma advertência'],
+      ['unwarn @pessoa [tudo]', 'Remover uma ou todas as advertências'],
       ['warnings @pessoa', 'Consultar as advertências'],
       ['enquete <título|opção1|opção2>', 'Criar uma enquete votável'],
       ['ticket <motivo>', 'Abrir um chamado com a administração'],

@@ -72,6 +72,10 @@ export async function addWarn(groupJid, userJid) {
   return await databaseManager.addWarn(groupJid, userJid);
 }
 
+export async function removeWarn(groupJid, userJid, amount = 1) {
+  return await databaseManager.removeWarn(groupJid, userJid, amount);
+}
+
 export async function resetWarns(groupJid, userJid) {
   return await databaseManager.resetWarns(groupJid, userJid);
 }

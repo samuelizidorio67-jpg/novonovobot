@@ -10,6 +10,7 @@ import { ContextManager } from './ContextManager.js';
 import { AIService } from './AIService.js';
 import { BOT_NAME } from '../config/messages.js';
 import { extractContextInfo } from '../utils/viewOnceManager.js';
+import { getGroupConfig } from '../database/sqlite.js';
 
 function normJid(jid) {
   if (!jid || typeof jid !== 'string') return '';
@@ -33,6 +34,12 @@ export class AutoReply {
 
     const from = msg.key.remoteJid;
     const isGroup = from.endsWith('@g.us');
+
+    // Respeita /ia off no grupo: o bot para de conversar e não responde menções/citações
+    if (isGroup && getGroupConfig(from).ai_chat === 0) {
+      return false;
+    }
+
     const sender = msg.key.participant || msg.key.remoteJid;
     const userName = msg.pushName || sender.split('@')[0];
 

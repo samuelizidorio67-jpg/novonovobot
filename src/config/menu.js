@@ -41,6 +41,7 @@ export const CATEGORIAS = [
     destaques: ['ia'],
     comandos: [
       ['ia <pergunta>', 'Pesquisar na internet e responder, lembrando o fio da conversa'],
+      ['ia <on|off>', 'Ativar ou desativar a IA e conversa do bot no grupo (admin)'],
     ],
   },
   {

@@ -479,7 +479,7 @@ export async function handleMessages(rawSock, msg) {
       // Sem imagem ou falha no envio: a mesma legenda vai como texto.
       return await enviarTexto({ text: legenda, mentions: [sender] });
     } else if (command === 'ia') {
-      await handleIaCommand(sock, msg, args);
+      await handleIaCommand(sock, msg, args, sender);
     }
 
     // Comandos Sociais

@@ -200,7 +200,8 @@ class DatabaseManager {
             antispam INTEGER DEFAULT 0,
             welcome INTEGER DEFAULT 0,
             rules TEXT DEFAULT '',
-            anti_delete INTEGER DEFAULT 0
+            anti_delete INTEGER DEFAULT 0,
+            ai_chat INTEGER DEFAULT 1
           );`,
 
           `CREATE TABLE IF NOT EXISTS reminders (
@@ -301,7 +302,8 @@ class DatabaseManager {
             antispam INTEGER DEFAULT 0,
             welcome INTEGER DEFAULT 0,
             rules TEXT DEFAULT '',
-            anti_delete INTEGER DEFAULT 0
+            anti_delete INTEGER DEFAULT 0,
+            ai_chat INTEGER DEFAULT 1
           );`,
 
           `CREATE TABLE IF NOT EXISTS reminders (
@@ -390,7 +392,9 @@ class DatabaseManager {
         'ALTER TABLE users ADD COLUMN IF NOT EXISTS highest_aura BIGINT DEFAULT 0;',
         'ALTER TABLE users ADD COLUMN IF NOT EXISTS total_xp_earned BIGINT DEFAULT 0;',
         'ALTER TABLE users ADD COLUMN IF NOT EXISTS total_money_earned BIGINT DEFAULT 0;',
-        'ALTER TABLE users ADD COLUMN IF NOT EXISTS title TEXT DEFAULT \'\';'
+        'ALTER TABLE users ADD COLUMN IF NOT EXISTS title TEXT DEFAULT \'\';',
+        'ALTER TABLE group_configs ADD COLUMN IF NOT EXISTS anti_delete INTEGER DEFAULT 0;',
+        'ALTER TABLE group_configs ADD COLUMN IF NOT EXISTS ai_chat INTEGER DEFAULT 1;'
       ];
       for (const alt of pgAlters) {
         try { await this.pgClient.query(alt); } catch (_) {}
@@ -410,7 +414,8 @@ class DatabaseManager {
         'ALTER TABLE users ADD COLUMN total_xp_earned INTEGER DEFAULT 0',
         'ALTER TABLE users ADD COLUMN total_money_earned INTEGER DEFAULT 0',
         'ALTER TABLE users ADD COLUMN title TEXT DEFAULT ""',
-        'ALTER TABLE group_configs ADD COLUMN anti_delete INTEGER DEFAULT 0'
+        'ALTER TABLE group_configs ADD COLUMN anti_delete INTEGER DEFAULT 0',
+        'ALTER TABLE group_configs ADD COLUMN ai_chat INTEGER DEFAULT 1'
       ];
       for (const alt of alters) {
         try { this.dbInstance.run(alt); } catch (_) {}
@@ -550,6 +555,7 @@ class DatabaseManager {
 
         const resGroups = await this.pgClient.query('SELECT * FROM group_configs');
         resGroups.rows.forEach(g => {
+          g.ai_chat = g.ai_chat === undefined || g.ai_chat === null ? 1 : Number(g.ai_chat);
           this.memoryStore.group_configs[g.group_jid] = g;
           this.memoryStore.configGrupos[g.group_jid] = { antiDelete: Boolean(g.anti_delete) };
         });
@@ -630,6 +636,7 @@ class DatabaseManager {
             const g = {};
             cols.forEach((col, idx) => g[col] = row[idx]);
             if (g.group_jid) {
+              g.ai_chat = g.ai_chat === undefined || g.ai_chat === null ? 1 : Number(g.ai_chat);
               this.memoryStore.group_configs[g.group_jid] = g;
               this.memoryStore.configGrupos[g.group_jid] = { antiDelete: Boolean(g.anti_delete) };
             }
@@ -833,15 +840,16 @@ class DatabaseManager {
       // 3. Salva Configurações de Grupos
       for (const [gJid, cfg] of Object.entries(this.memoryStore.group_configs)) {
         const antiDel = this.memoryStore.configGrupos[gJid]?.antiDelete ? 1 : 0;
+        const aiChat = cfg.ai_chat === undefined || cfg.ai_chat === null ? 1 : (cfg.ai_chat ? 1 : 0);
         if (this.isPg) {
           await this.pgClient.query(
-            'INSERT INTO group_configs (group_jid, antilink, antispam, welcome, rules, anti_delete) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (group_jid) DO UPDATE SET antilink = $2, antispam = $3, welcome = $4, rules = $5, anti_delete = $6',
-            [gJid, cfg.antilink || 0, cfg.antispam || 0, cfg.welcome || 0, cfg.rules || '', antiDel]
+            'INSERT INTO group_configs (group_jid, antilink, antispam, welcome, rules, anti_delete, ai_chat) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (group_jid) DO UPDATE SET antilink = $2, antispam = $3, welcome = $4, rules = $5, anti_delete = $6, ai_chat = $7',
+            [gJid, cfg.antilink || 0, cfg.antispam || 0, cfg.welcome || 0, cfg.rules || '', antiDel, aiChat]
           );
         } else if (this.dbInstance) {
           this.dbInstance.run(
-            'INSERT OR REPLACE INTO group_configs (group_jid, antilink, antispam, welcome, rules, anti_delete) VALUES (?, ?, ?, ?, ?, ?)',
-            [gJid, cfg.antilink || 0, cfg.antispam || 0, cfg.welcome || 0, cfg.rules || '', antiDel]
+            'INSERT OR REPLACE INTO group_configs (group_jid, antilink, antispam, welcome, rules, anti_delete, ai_chat) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            [gJid, cfg.antilink || 0, cfg.antispam || 0, cfg.welcome || 0, cfg.rules || '', antiDel, aiChat]
           );
         }
       }
@@ -1177,12 +1185,15 @@ class DatabaseManager {
         antilink: 0,
         antispam: 0,
         welcome: 0,
-        rules: ''
+        rules: '',
+        ai_chat: 1
       };
       this.memoryStore.configGrupos[groupJid] = { antiDelete: false };
       this.updateGroupConfig(groupJid, {}).catch(err => {
         this.logErr(`Erro ao salvar nova config do grupo ${groupJid}:`, err);
       });
+    } else if (this.memoryStore.group_configs[groupJid].ai_chat === undefined || this.memoryStore.group_configs[groupJid].ai_chat === null) {
+      this.memoryStore.group_configs[groupJid].ai_chat = 1;
     }
     return this.memoryStore.group_configs[groupJid];
   }
@@ -1192,17 +1203,19 @@ class DatabaseManager {
     Object.assign(config, updates);
 
     const antiDel = this.memoryStore.configGrupos[groupJid]?.antiDelete ? 1 : 0;
+    const aiChat = config.ai_chat === undefined || config.ai_chat === null ? 1 : (config.ai_chat ? 1 : 0);
+    config.ai_chat = aiChat;
 
     try {
       if (this.isPg) {
         await this.pgClient.query(
-          'INSERT INTO group_configs (group_jid, antilink, antispam, welcome, rules, anti_delete) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (group_jid) DO UPDATE SET antilink = $2, antispam = $3, welcome = $4, rules = $5, anti_delete = $6',
-          [groupJid, config.antilink || 0, config.antispam || 0, config.welcome || 0, config.rules || '', antiDel]
+          'INSERT INTO group_configs (group_jid, antilink, antispam, welcome, rules, anti_delete, ai_chat) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (group_jid) DO UPDATE SET antilink = $2, antispam = $3, welcome = $4, rules = $5, anti_delete = $6, ai_chat = $7',
+          [groupJid, config.antilink || 0, config.antispam || 0, config.welcome || 0, config.rules || '', antiDel, aiChat]
         );
       } else if (this.dbInstance) {
         this.dbInstance.run(
-          'INSERT OR REPLACE INTO group_configs (group_jid, antilink, antispam, welcome, rules, anti_delete) VALUES (?, ?, ?, ?, ?, ?)',
-          [groupJid, config.antilink || 0, config.antispam || 0, config.welcome || 0, config.rules || '', antiDel]
+          'INSERT OR REPLACE INTO group_configs (group_jid, antilink, antispam, welcome, rules, anti_delete, ai_chat) VALUES (?, ?, ?, ?, ?, ?, ?)',
+          [groupJid, config.antilink || 0, config.antispam || 0, config.welcome || 0, config.rules || '', antiDel, aiChat]
         );
         this.persistSqliteFile();
       }

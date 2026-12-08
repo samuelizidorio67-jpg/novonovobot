@@ -1,6 +1,8 @@
 import axios from 'axios';
 import { askAiChat } from '../utils/aiService.js';
-import { aviso, erro, info, sucesso, uso } from '../config/messages.js';
+import { aviso, erro, info, sucesso, uso, grupoApenas, adminOuDonoApenas, estado } from '../config/messages.js';
+import { getGroupConfig, updateGroupConfig } from '../database/sqlite.js';
+import { isSenderAdminOrOwner } from './admin_extra/warn.js';
 import { getTrocas, registrarTroca, limparTrocas, montarContexto } from '../utils/iaMemory.js';
 
 // Alguns sites bloqueiam requisições sem cara de navegador.
@@ -221,14 +223,55 @@ function formatarResposta(texto) {
     .trim();
 }
 
-export async function handleIaCommand(sock, msg, args) {
+export async function handleIaCommand(sock, msg, args, resolvedSender = null) {
   const from = msg.key.remoteJid;
-  const sender = msg.key.participant || msg.key.remoteJid;
+  const isGroup = from.endsWith('@g.us');
+  const sender = resolvedSender || msg.key.participant || msg.key.remoteJid;
   const question = args.join(' ').trim();
 
   if (!question) {
+    const extraGrupo = isGroup
+      ? `\nEstado no grupo: *${estado(getGroupConfig(from).ai_chat !== 0)}* (admins: \`/ia on\` ou \`/ia off\`)`
+      : '';
     return sock.sendMessage(from, {
-      text: uso('/ia <sua pergunta>', 'Exemplo: /ia quais foram as principais notícias de tecnologia hoje?\nPara começar do zero: `/ia limpar`')
+      text: uso('/ia <sua pergunta>', `Exemplo: /ia quais foram as principais notícias de tecnologia hoje?\nPara começar do zero: \`/ia limpar\`${extraGrupo}`)
+    }, { quoted: msg });
+  }
+
+  // Controle de conversa/IA por grupo (/ia off, /ia on, /ia status)
+  const singleArg = args.length === 1 ? args[0].trim().toLowerCase() : '';
+  const isOff = ['off', 'desativar', 'desligar', 'parar', 'silenciar'].includes(singleArg);
+  const isOn = ['on', 'ativar', 'ligar'].includes(singleArg);
+  const isStatus = singleArg === 'status';
+
+  if (isOff || isOn) {
+    if (!isGroup) {
+      return sock.sendMessage(from, { text: grupoApenas() }, { quoted: msg });
+    }
+
+    const groupMetadata = await sock.groupMetadata(from);
+    const participants = groupMetadata.participants;
+
+    if (!(await isSenderAdminOrOwner(sock, from, participants, sender, msg))) {
+      return sock.sendMessage(from, { text: adminOuDonoApenas() }, { quoted: msg });
+    }
+
+    const active = isOn ? 1 : 0;
+    await updateGroupConfig(from, { ai_chat: active });
+
+    const text = isOn
+      ? `🤖 Conversa com IA foi *${estado(true)}* neste grupo.`
+      : `🤖 Conversa com IA foi *${estado(false)}* neste grupo. O bot não vai mais conversar nem responder \`/ia\` aqui (use \`/ia on\` para reativar).`;
+    return sock.sendMessage(from, { text }, { quoted: msg });
+  }
+
+  if (isStatus) {
+    if (!isGroup) {
+      return sock.sendMessage(from, { text: grupoApenas() }, { quoted: msg });
+    }
+    const cfg = getGroupConfig(from);
+    return sock.sendMessage(from, {
+      text: `🤖 Conversa com IA neste grupo: *${estado(cfg.ai_chat !== 0)}*.\n💡 Administradores podem alterar com \`/ia on\` ou \`/ia off\`.`
     }, { quoted: msg });
   }
 
@@ -239,6 +282,12 @@ export async function handleIaCommand(sock, msg, args) {
       text: haviaHistorico
         ? sucesso('Histórico do /ia apagado. A próxima pergunta começa do zero.')
         : info('Não havia histórico do /ia para apagar.')
+    }, { quoted: msg });
+  }
+
+  if (isGroup && getGroupConfig(from).ai_chat === 0) {
+    return sock.sendMessage(from, {
+      text: aviso('A conversa com IA está desativada neste grupo. Um administrador pode reativar com `/ia on`.')
     }, { quoted: msg });
   }
 

@@ -32,10 +32,10 @@ export class AIService {
         14
       );
 
-      const response = await askAiChat(messages, { temperature: 0.7 });
+      const response = await askAiChat(messages, { temperature: 0.9, max_tokens: 220 });
 
       if (!response) {
-        return '😅 Tive um pequeno lapso aqui... Pode repetir o que você disse?';
+        return 'oxi deu branco aqui kkkkk fala de novo';
       }
 
       const cleaned = response

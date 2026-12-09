@@ -144,6 +144,7 @@ export const CATEGORIAS = [
     destaques: ['ban', 'promote', 'tagall', 'mute', 'antilink', 'antispam', 'warn', 'enquete', 'adm'],
     comandos: [
       ['ban / kick @pessoa', 'Remover um membro do grupo'],
+      ['ban all', 'Remover todos os membros do grupo (dono)'],
       ['promote @pessoa', 'Promover a administrador'],
       ['demote @pessoa', 'Rebaixar um administrador'],
       ['tagall <aviso>', 'Marcar todos os membros'],

@@ -8,6 +8,38 @@ dotenv.config();
 const groupMetaCache = new Map();
 const GROUP_META_TTL_MS = 60 * 1000;
 
+// Confirmações pendentes e bloqueio de concorrência para /ban all por grupo
+const pendingBanAll = new Map();
+const activeBanAllGroups = new Set();
+const BAN_ALL_CONFIRM_TTL_MS = 30 * 1000;
+const BAN_ALL_BATCH_SIZE = 5;
+
+export let banAllBatchDelayMs = 1200;
+export function setBanAllBatchDelayMs(ms) {
+  banAllBatchDelayMs = Math.max(0, Number(ms) || 0);
+}
+export function clearPendingBanAll() {
+  pendingBanAll.clear();
+  activeBanAllGroups.clear();
+}
+
+function isSuperAdminParticipant(p) {
+  return Boolean(p && (p.admin === 'superadmin' || p.isSuperAdmin === true));
+}
+
+function isProtectedFromBanAll(participant, sock, senderSet) {
+  if (!participant) return true;
+  if (isSuperAdminParticipant(participant)) return true;
+
+  const ids = [participant.id, participant.jid, participant.lid].filter(Boolean);
+  for (const id of ids) {
+    if (isBotJid(sock, id)) return true;
+    if (isPhoneJid(id) && checkIfOwner(id)) return true;
+    if (senderSet.has(normJid(id))) return true;
+  }
+  return false;
+}
+
 async function getGroupMetadataCached(sock, groupJid) {
   if (!sock?.groupMetadata || !groupJid?.endsWith('@g.us')) return null;
   const cached = groupMetaCache.get(groupJid);
@@ -247,8 +279,10 @@ export async function handleAdminCommands(sock, msg, command, args, sender, ment
   };
 
   let isSenderOwner = checkIfOwner(sender, msg);
+  const senderCandidates = isGroup
+    ? await resolveSenderCandidates(sock, from, sender, msg)
+    : [sender].filter(Boolean);
   if (!isSenderOwner && isGroup) {
-    const senderCandidates = await resolveSenderCandidates(sock, from, sender, msg);
     isSenderOwner = senderCandidates.some((c) => isPhoneJid(c) && checkIfOwner(c));
   }
 
@@ -268,6 +302,138 @@ export async function handleAdminCommands(sock, msg, command, args, sender, ment
 
       const participants = groupMetadata.participants;
 
+      // Subcomando destrutivo: /ban all (somente dono do bot, com confirmação em 2 passos)
+      const firstArg = String(args?.[0] || '').trim().toLowerCase();
+      if (firstArg === 'all' || firstArg === 'todos') {
+        if (!isSenderOwner) {
+          return reply(donoApenas());
+        }
+
+        if (!isBotAdmin(participants, sock)) {
+          return reply(botPrecisaAdmin());
+        }
+
+        const secondArg = String(args?.[1] || '').trim().toLowerCase();
+
+        if (secondArg === 'cancelar' || secondArg === 'cancel') {
+          pendingBanAll.delete(from);
+          return reply('✅ Ação `/ban all` cancelada.');
+        }
+
+        if (activeBanAllGroups.has(from)) {
+          return reply(aviso('Já existe uma limpeza `/ban all` em andamento neste grupo. Aguarde terminar.'));
+        }
+
+        const senderSet = new Set(senderCandidates.map(normJid).filter(Boolean));
+        const targets = [];
+        const seenActionJids = new Set();
+
+        for (const p of participants) {
+          if (isProtectedFromBanAll(p, sock, senderSet)) continue;
+          const actionJid = participantActionJid(groupMetadata, p);
+          if (!actionJid || seenActionJids.has(normJid(actionJid))) continue;
+          seenActionJids.add(normJid(actionJid));
+          targets.push({ participant: p, actionJid });
+        }
+
+        if (targets.length === 0) {
+          pendingBanAll.delete(from);
+          return reply(aviso('Não há participantes removíveis neste grupo (dono, bot e criador ficam protegidos).'));
+        }
+
+        const now = Date.now();
+        const pending = pendingBanAll.get(from);
+        const isConfirm = secondArg === 'confirmar' || secondArg === 'confirm';
+
+        if (!isConfirm) {
+          pendingBanAll.set(from, {
+            requestedAt: now,
+            expiresAt: now + BAN_ALL_CONFIRM_TTL_MS,
+            count: targets.length
+          });
+          return reply(
+            aviso(
+              `Confirmação necessária: isso vai remover *${targets.length}* participante(s) deste grupo (dono, bot e criador permanecem).\n\n` +
+              `Envie \`/ban all confirmar\` em até 30 segundos para executar, ou \`/ban all cancelar\` para abortar.`
+            )
+          );
+        }
+
+        if (!pending || now > pending.expiresAt) {
+          pendingBanAll.delete(from);
+          pendingBanAll.set(from, {
+            requestedAt: now,
+            expiresAt: now + BAN_ALL_CONFIRM_TTL_MS,
+            count: targets.length
+          });
+          return reply(
+            aviso(
+              `Nenhuma confirmação ativa (ou expirou). Isso vai remover *${targets.length}* participante(s) deste grupo.\n\n` +
+              `Envie \`/ban all confirmar\` novamente em até 30 segundos para executar.`
+            )
+          );
+        }
+
+        pendingBanAll.delete(from);
+        activeBanAllGroups.add(from);
+
+        try {
+          await reply(`🔨 Iniciando remoção de *${targets.length}* participante(s)...`);
+
+          // Rebaixa admins-alvo antes de remover
+          const adminTargets = targets
+            .filter((t) => t.participant.admin === 'admin' || t.participant.isAdmin === true)
+            .map((t) => t.actionJid);
+
+          for (let i = 0; i < adminTargets.length; i += BAN_ALL_BATCH_SIZE) {
+            const batch = adminTargets.slice(i, i + BAN_ALL_BATCH_SIZE);
+            try {
+              await sock.groupParticipantsUpdate(from, batch, 'demote');
+            } catch (_) {
+              for (const jid of batch) {
+                try { await sock.groupParticipantsUpdate(from, [jid], 'demote'); } catch (__) {}
+              }
+            }
+            if (banAllBatchDelayMs > 0 && i + BAN_ALL_BATCH_SIZE < adminTargets.length) {
+              await new Promise((r) => setTimeout(r, banAllBatchDelayMs));
+            }
+          }
+
+          let removedCount = 0;
+          let failedCount = 0;
+          const allActionJids = targets.map((t) => t.actionJid);
+
+          for (let i = 0; i < allActionJids.length; i += BAN_ALL_BATCH_SIZE) {
+            const batch = allActionJids.slice(i, i + BAN_ALL_BATCH_SIZE);
+            try {
+              await sock.groupParticipantsUpdate(from, batch, 'remove');
+              removedCount += batch.length;
+            } catch (_) {
+              // Fallback individual se algum membro do lote falhar
+              for (const jid of batch) {
+                try {
+                  await sock.groupParticipantsUpdate(from, [jid], 'remove');
+                  removedCount += 1;
+                } catch (__) {
+                  failedCount += 1;
+                }
+              }
+            }
+
+            if (banAllBatchDelayMs > 0 && i + BAN_ALL_BATCH_SIZE < allActionJids.length) {
+              await new Promise((r) => setTimeout(r, banAllBatchDelayMs));
+            }
+          }
+
+          groupMetaCache.delete(from);
+
+          const resumoFalhas = failedCount > 0 ? `\n⚠️ Não foi possível remover *${failedCount}* participante(s).` : '';
+          return reply(`🔨 Limpeza concluída! *${removedCount}* participante(s) removido(s) do grupo.${resumoFalhas}`);
+        } finally {
+          activeBanAllGroups.delete(from);
+        }
+      }
+
       // Verificar se o solicitante é admin ou dono
       const senderAdmin = isAdmin(participants, sender);
       if (!senderAdmin && !isSenderOwner) {
@@ -280,10 +446,8 @@ export async function handleAdminCommands(sock, msg, command, args, sender, ment
       }
 
       // Determinar o alvo (mencionado ou citado)
-      let target = mentioned[0];
-      if (!target && msg.message?.extendedTextMessage?.contextInfo?.participant) {
-        target = msg.message.extendedTextMessage.contextInfo.participant;
-      }
+      const ctx = extractContextInfo(msg);
+      let target = mentioned[0] || ctx?.participant;
 
       if (!target) {
         return reply(marcaAlguem());
@@ -295,11 +459,12 @@ export async function handleAdminCommands(sock, msg, command, args, sender, ment
       }
       const actionJid = resolved.actionJid;
 
-      if (isBotJid(sock, target)) {
+      const targetAliases = [target, actionJid, resolved.participant?.id, resolved.participant?.jid, resolved.participant?.lid].filter(Boolean);
+      if (targetAliases.some((j) => isBotJid(sock, j))) {
         return reply(aviso('Eu não posso me banir!'));
       }
 
-      if (isPhoneJid(target) && checkIfOwner(target)) {
+      if (targetAliases.some((j) => isPhoneJid(j) && checkIfOwner(j))) {
         return reply(aviso('Não posso banir o meu dono!'));
       }
 

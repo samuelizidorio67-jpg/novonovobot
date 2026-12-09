@@ -12,6 +12,7 @@
  */
 
 import axios from 'axios';
+import pino from 'pino';
 
 export const WA_WEB_SW_URL = 'https://web.whatsapp.com/sw.js';
 export const BAILEYS_MONOREPO_VERSION_URL =
@@ -111,8 +112,203 @@ export function criarCacheDeTentativas(ttlMs = 60 * 60 * 1000) {
   };
 }
 
-const RUIDO_DE_SESSAO = /Bad MAC|Session error:|Failed to decrypt message with any known session|verifyMAC|doDecryptWhisperMessage/;
+const RUIDO_DE_SESSAO = /Bad MAC|Session error:|Failed to decrypt message|No matching sessions found|MessageCounterError|verifyMAC|doDecryptWhisperMessage/i;
 const INTERVALO_RESUMO_MS = 5 * 60 * 1000;
+
+/**
+ * Cria um logger Pino para o Baileys que suprime o ruído de Bad MAC,
+ * mas exibe avisos e erros operacionais críticos (ex.: falha na fila offline,
+ * stream errored, retry, auto-flush do buffer) em vez de silenciar tudo.
+ */
+export function criarLoggerBaileys({
+  onWarn = (msg) => console.warn(msg),
+  onError = (msg) => console.error(msg)
+} = {}) {
+  const destino = {
+    write(linha) {
+      let parsed;
+      try {
+        parsed = JSON.parse(linha);
+      } catch (_) {
+        return;
+      }
+
+      const level = Number(parsed?.level || 0);
+      const msg = typeof parsed?.msg === 'string' ? parsed.msg : '';
+      const errObj = parsed?.err || parsed?.error;
+      const errMsg = typeof errObj?.message === 'string'
+        ? errObj.message
+        : (typeof errObj === 'string' ? errObj : '');
+      const combinado = `${msg} ${errMsg}`.trim();
+
+      if (!combinado || RUIDO_DE_SESSAO.test(combinado)) {
+        return;
+      }
+
+      const texto = errMsg && msg && !msg.includes(errMsg)
+        ? `${msg} (${errMsg})`
+        : (msg || errMsg);
+
+      if (level >= 50) {
+        onError(`[baileys] ❌ ${texto}`);
+      } else if (level >= 40) {
+        onWarn(`[baileys] ⚠️ ${texto}`);
+      }
+    }
+  };
+
+  return pino(
+    {
+      level: 'warn',
+      serializers: {
+        err: pino.stdSerializers.err,
+        error: pino.stdSerializers.err
+      }
+    },
+    destino
+  );
+}
+
+/**
+ * Converte a chave de uma mensagem que falhou ao descriptografar nos endereços
+ * Signal (`<user>.<device>`) armazenados em `session-<addr>.json`.
+ * Em grupos, o alvo da sessão 1:1 é o participante (nunca o `@g.us`).
+ */
+export function extrairEnderecosDeSessaoParaReset(chave) {
+  if (!chave || typeof chave !== 'object') return [];
+
+  const remoteJid = String(chave.remoteJid || '');
+  const isGroup = remoteJid.endsWith('@g.us');
+  const candidatos = isGroup
+    ? [chave.participant, chave.participantLid, chave.participantPn, chave.participantAlt]
+    : [chave.remoteJid, chave.senderLid, chave.senderPn, chave.remoteJidAlt];
+
+  const enderecos = [];
+  const add = (addr) => {
+    if (addr && !enderecos.includes(addr)) enderecos.push(addr);
+  };
+
+  for (const jid of candidatos) {
+    if (!jid || typeof jid !== 'string' || jid.endsWith('@g.us') || jid === 'status@broadcast') {
+      continue;
+    }
+    const localPart = jid.split('@')[0];
+    if (!localPart) continue;
+
+    const [user, deviceRaw] = localPart.split(':');
+    if (!user) continue;
+
+    const device = Number.parseInt(deviceRaw, 10);
+    if (Number.isInteger(device) && device > 0) {
+      add(`${user}.${device}`);
+    }
+    add(`${user}.0`);
+  }
+
+  return enderecos;
+}
+
+/**
+ * Watchdog de saúde da sessão do Baileys:
+ *  - Detecta event-buffer preso (isBuffering() === true além de maxBufferMs) e força flush.
+ *  - Detecta "sessão surda" (CB:message entrando no WebSocket sem gerar messages.upsert
+ *    por mais de deafThresholdMs) e dispara reconexão limpa.
+ */
+export function criarMonitorDeSaudeDeSessao({
+  now = () => Date.now(),
+  maxBufferMs = 25 * 1000,
+  deafThresholdMs = 45 * 1000,
+  minRawMessagesForDeaf = 2,
+  isBuffering = () => false,
+  onForceFlush = () => {},
+  onDeafSession = () => {}
+} = {}) {
+  let bufferStuckSince = null;
+  let pendingRawMessages = 0;
+  let firstPendingRawAt = null;
+  let lastRawMessageAt = null;
+  let lastUpsertAt = null;
+  let offlineCatchUpActive = false;
+  let offlineCatchUpCompletedAt = null;
+  let deafTriggered = false;
+
+  function shouldTrackRawNode(node) {
+    const from = String(node?.attrs?.from || '');
+    if (!from || from === 'status@broadcast' || from.endsWith('@newsletter')) {
+      return false;
+    }
+    const children = Array.isArray(node?.content) ? node.content : [];
+    const isMsmsg = children.some((c) => c?.tag === 'enc' && c?.attrs?.type === 'msmsg');
+    if (isMsmsg) {
+      return false;
+    }
+    return true;
+  }
+
+  return {
+    recordOfflinePreview() {
+      offlineCatchUpActive = true;
+    },
+    recordOfflineDone() {
+      offlineCatchUpActive = false;
+      offlineCatchUpCompletedAt = now();
+    },
+    recordRawMessage(node) {
+      if (!shouldTrackRawNode(node)) return;
+      const t = now();
+      lastRawMessageAt = t;
+      pendingRawMessages += 1;
+      if (firstPendingRawAt === null) {
+        firstPendingRawAt = t;
+      }
+    },
+    recordMessageUpsert() {
+      lastUpsertAt = now();
+      pendingRawMessages = 0;
+      firstPendingRawAt = null;
+      deafTriggered = false;
+    },
+    check() {
+      const t = now();
+
+      if (typeof isBuffering === 'function' && isBuffering()) {
+        if (bufferStuckSince === null) {
+          bufferStuckSince = t;
+        } else if (t - bufferStuckSince >= maxBufferMs) {
+          const stuckMs = t - bufferStuckSince;
+          bufferStuckSince = null;
+          onForceFlush({ stuckMs });
+        }
+      } else {
+        bufferStuckSince = null;
+      }
+
+      if (
+        !deafTriggered &&
+        pendingRawMessages >= minRawMessagesForDeaf &&
+        firstPendingRawAt !== null &&
+        t - firstPendingRawAt >= deafThresholdMs
+      ) {
+        deafTriggered = true;
+        onDeafSession({
+          pendingRawMessages,
+          elapsedMs: t - firstPendingRawAt,
+          offlineCatchUpActive
+        });
+      }
+    },
+    getSnapshot() {
+      return {
+        pendingRawMessages,
+        lastRawMessageAt,
+        lastUpsertAt,
+        offlineCatchUpActive,
+        offlineCatchUpCompletedAt,
+        isBuffering: Boolean(typeof isBuffering === 'function' && isBuffering())
+      };
+    }
+  };
+}
 
 /**
  * Substitui console.error por uma versão que troca os stack traces de Bad MAC

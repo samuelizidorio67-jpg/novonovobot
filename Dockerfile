@@ -26,10 +26,11 @@ RUN pip3 install --no-cache-dir --break-system-packages curl_cffi bgutil-ytdlp-p
 
 WORKDIR /app
 
-# Copia arquivos de dependencias do Node.js
+# Copia arquivos de dependencias do Node.js e script de patch do Baileys (usado no postinstall)
 COPY package*.json ./
+COPY scripts ./scripts
 
-# Instala as dependencias do projeto
+# Instala as dependencias do projeto (aplica patch-baileys via postinstall)
 RUN npm install
 
 # Copia o codigo do projeto para a imagem

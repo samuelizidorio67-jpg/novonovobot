@@ -5,6 +5,8 @@
   "main": "index.js",
   "type": "module",
   "scripts": {
+    "postinstall": "node scripts/patch-baileys.js",
+    "prestart": "node scripts/patch-baileys.js",
     "start": "node index.js",
     "reset-session": "node -e \"const d=process.env.DATA_DIR||'.';import('fs').then(f=>{f.rmSync(d+'/session',{recursive:true,force:true});console.log('Pasta session limpa com sucesso!');})\""
   },

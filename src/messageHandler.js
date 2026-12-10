@@ -2,7 +2,7 @@ import { handleIaCommand } from './commands/ia.js';
 import path from 'path';
 import fs from 'fs';
 import { jidNormalizedUser, USyncQuery, USyncUser } from '@whiskeysockets/baileys';
-import { recordIncomingViewOnce } from './utils/viewOnceManager.js';
+import { recordIncomingViewOnce, unwrapMessageContent } from './utils/viewOnceManager.js';
 import { handleSocialCommands } from './commands/social.js';
 import { handleAdminCommands } from './commands/admin.js';
 import { handleMediaCommands } from './commands/media.js';
@@ -272,19 +272,8 @@ export async function handleMessages(rawSock, msg) {
   recordIncomingViewOnce(msg, from);
 
   // Extrair texto da mensagem desempacotando todos os wrappers do Baileys e WhatsApp Business
-  let messageObj = msg.message;
-  while (messageObj) {
-    if (messageObj.ephemeralMessage?.message) messageObj = messageObj.ephemeralMessage.message;
-    else if (messageObj.viewOnceMessage?.message) messageObj = messageObj.viewOnceMessage.message;
-    else if (messageObj.viewOnceMessageV2?.message) messageObj = messageObj.viewOnceMessageV2.message;
-    else if (messageObj.viewOnceMessageV2Extension?.message) messageObj = messageObj.viewOnceMessageV2Extension.message;
-    else if (messageObj.documentWithCaptionMessage?.message) messageObj = messageObj.documentWithCaptionMessage.message;
-    else if (messageObj.deviceSentMessage?.message) messageObj = messageObj.deviceSentMessage.message;
-    else if (messageObj.businessMessage?.message) messageObj = messageObj.businessMessage.message;
-    else if (messageObj.botInvokeMessage?.message) messageObj = messageObj.botInvokeMessage.message;
-    else if (messageObj.editedMessage?.message?.protocolMessage?.editedMessage) messageObj = messageObj.editedMessage.message.protocolMessage.editedMessage;
-    else break;
-  }
+  const { content: unwrappedContent } = unwrapMessageContent(msg.message);
+  const messageObj = unwrappedContent || msg.message;
 
   let body = '';
   if (messageObj?.conversation) {

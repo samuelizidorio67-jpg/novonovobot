@@ -25,14 +25,31 @@ export class AIService {
         userFacts: context.userFacts
       });
 
+      let effectivePrompt = userPrompt;
+      if (context.quotedText) {
+        const rawHistory = conversationMemory.getRawHistory(context.chatJid);
+        const lastBotMsg = [...rawHistory].reverse().find((m) => m.isBot);
+        const quotedSnippet = context.quotedText.slice(0, 140).trim();
+        if (quotedSnippet && (!lastBotMsg || !lastBotMsg.text.includes(quotedSnippet.slice(0, 40)))) {
+          effectivePrompt = `(respondendo à sua mensagem "${quotedSnippet}") ${userPrompt}`;
+        }
+      }
+
       const messages = conversationMemory.getMultiTurnMessages(
         context.chatJid,
         systemInstruction,
-        userPrompt,
-        14
+        effectivePrompt,
+        10,
+        {
+          currentMessageId: context.messageId,
+          imageDataUrl: context.imageDataUrl || null
+        }
       );
 
-      const response = await askAiChat(messages, { temperature: 0.9, max_tokens: 220 });
+      const response = await askAiChat(messages, {
+        temperature: 0.9,
+        max_tokens: context.imageDataUrl ? 260 : 220
+      });
 
       if (!response) {
         return 'oxi deu branco aqui kkkkk fala de novo';
@@ -43,13 +60,13 @@ export class AIService {
         .replace(new RegExp(`^\\[${BOT_NAME}\\]:\\s*`, 'i'), '')
         .replace(new RegExp(`^${charInfo.nickname}:\\s*`, 'i'), '')
         .replace(/^WhatsApp Automation Bot:\s*/i, '')
-        .replace(/^\[WhatsApp Automation Bot\]:\s*/i, '')
+        .replace(/^\[WhatsApp Automation Bot\]:\\s*/i, '')
         .replace(/^Bot:\s*/i, '')
         .trim();
 
-      return cleaned;
+      return cleaned || 'oxi deu branco aqui kkkkk fala de novo';
     } catch (err) {
-      console.error('Erro ao gerar resposta na IA de interação:', err.message);
+      console.error(`Erro ao gerar resposta na IA de interação (status=${err?.status ?? 'N/A'}):`, err.message);
       return null;
     }
   }

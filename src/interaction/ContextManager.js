@@ -11,6 +11,38 @@ import { getUser, updateUser } from '../database/sqlite.js';
 import { FACTS_PATH } from '../config/paths.js';
 
 const FACTS_FILE = FACTS_PATH;
+const GROUP_META_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutos
+const groupMetaCacheBySock = new WeakMap();
+
+export async function getGroupMetadataCached(sock, groupJid) {
+  if (!sock?.groupMetadata || !groupJid || !groupJid.endsWith('@g.us')) return null;
+
+  const cacheKeySock = sock._rawSock || sock;
+  let sockCache = groupMetaCacheBySock.get(cacheKeySock);
+  if (!sockCache) {
+    sockCache = new Map();
+    groupMetaCacheBySock.set(cacheKeySock, sockCache);
+  }
+
+  const now = Date.now();
+  const cached = sockCache.get(groupJid);
+  if (cached && cached.expiresAt > now) {
+    return cached.data;
+  }
+
+  try {
+    const data = await sock.groupMetadata(groupJid);
+    if (data) {
+      sockCache.set(groupJid, { data, expiresAt: now + GROUP_META_CACHE_TTL_MS });
+      if (sockCache.size > 200) {
+        sockCache.delete(sockCache.keys().next().value);
+      }
+    }
+    return data || null;
+  } catch (_) {
+    return cached?.data || null;
+  }
+}
 
 // Memória local em arquivo JSON para persistência de fatos rápidos
 let userFactsStore = {};
@@ -142,7 +174,7 @@ export class ContextManager {
    * @param {string} groupName Nome do grupo (opcional)
    * @returns {Object} Dados completos de contexto
    */
-  static async buildContext(sock, msg, groupName = null) {
+  static async buildContext(sock, msg, groupName = null, extra = {}) {
     const from = msg.key.remoteJid;
     const isGroup = from.endsWith('@g.us');
     const sender = msg.key.participant || msg.key.remoteJid;
@@ -151,7 +183,7 @@ export class ContextManager {
     let finalGroupName = groupName;
     if (isGroup && !finalGroupName) {
       try {
-        const metadata = await sock.groupMetadata(from).catch(() => null);
+        const metadata = await getGroupMetadataCached(sock, from);
         finalGroupName = metadata?.subject || 'Grupo do WhatsApp';
       } catch (_) {
         finalGroupName = 'Grupo do WhatsApp';
@@ -175,13 +207,16 @@ export class ContextManager {
 
     return {
       chatJid: from,
+      messageId: msg.key?.id || null,
       isGroup,
       sender,
       userName,
       groupName: finalGroupName,
       timeContext,
       history: formattedHistory,
-      userFacts
+      userFacts,
+      ...(extra.quotedText ? { quotedText: extra.quotedText } : {}),
+      ...(extra.imageDataUrl ? { imageDataUrl: extra.imageDataUrl } : {})
     };
   }
 }

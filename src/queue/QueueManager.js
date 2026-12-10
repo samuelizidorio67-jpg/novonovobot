@@ -8,6 +8,7 @@ export const Priority = {
 
 const PREFERRED_JID_TTL_MS = 30 * 60 * 1000; // 30 minutos
 const MAX_ROUTING_CACHE_SIZE = 500;
+const MAX_BOT_SENT_IDS = 2000;
 
 export function isBadRequestError(err) {
   if (!err) return false;
@@ -65,6 +66,9 @@ class QueueManager {
     // Mapeia aliases de chats privados (@lid <-> @s.whatsapp.net) e JID preferido após fallback de bad-request
     this.chatAliases = new Map();
     this.preferredJidCache = new Map();
+
+    // Rastreia IDs das mensagens enviadas pelo próprio bot para reconhecer citações com 100% de precisão
+    this.botSentMessageIds = new Set();
 
     // Configuração de delay humanizado (2000ms a 3000ms, 2.0s a 3.0s)
     this.minDelay = 2000;
@@ -135,6 +139,25 @@ class QueueManager {
   clearRoutingCache() {
     this.chatAliases.clear();
     this.preferredJidCache.clear();
+  }
+
+  recordBotMessageId(id) {
+    if (!id || typeof id !== 'string') return;
+    if (this.botSentMessageIds.has(id)) return;
+    this.botSentMessageIds.add(id);
+    if (this.botSentMessageIds.size > MAX_BOT_SENT_IDS) {
+      const oldest = this.botSentMessageIds.values().next().value;
+      this.botSentMessageIds.delete(oldest);
+    }
+  }
+
+  isBotMessageId(id) {
+    if (!id || typeof id !== 'string') return false;
+    return this.botSentMessageIds.has(id);
+  }
+
+  clearBotMessageIds() {
+    this.botSentMessageIds.clear();
   }
 
   collectFallbackJids(primaryJid, originalJid, options = {}) {
@@ -335,6 +358,7 @@ class QueueManager {
     while (attempt <= delays.length) {
       try {
         const result = await rawSock.sendMessage(activeJid, content, options);
+        if (result?.key?.id) this.recordBotMessageId(result.key.id);
         return result;
       } catch (err) {
         if (isBadRequestError(err)) {
@@ -348,6 +372,7 @@ class QueueManager {
           for (const altJid of fallbacks) {
             try {
               const result = await rawSock.sendMessage(altJid, content, options);
+              if (result?.key?.id) this.recordBotMessageId(result.key.id);
               this.setPreferredJid(jid, altJid);
               console.warn(`[QUEUE FALLBACK] Envio para ${activeJid} falhou com bad-request; entregue via ${altJid}.`);
               return result;

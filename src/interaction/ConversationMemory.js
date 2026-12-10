@@ -3,6 +3,8 @@
  * Gerencia a memória de conversas em segundo plano por grupo/chat.
  */
 
+import { buildMultimodalContent } from '../utils/visionHelper.js';
+
 class ConversationMemory {
   constructor(limit = 30) {
     this.limit = limit;
@@ -54,37 +56,66 @@ class ConversationMemory {
    * @param {string} systemInstruction Instrução de sistema
    * @param {string} currentPrompt Prompt da mensagem atual
    * @param {number} maxTurns Máximo de mensagens anteriores
+   * @param {Object} options Opções extras ({ currentMessageId, maxEntryChars })
    * @returns {Array<{role: string, content: string}>}
    */
-  getMultiTurnMessages(chatJid, systemInstruction, currentPrompt, maxTurns = 12) {
+  getMultiTurnMessages(chatJid, systemInstruction, currentPrompt, maxTurns = 12, options = {}) {
     const rawHistory = this.memory.get(chatJid) || [];
     const recent = rawHistory.slice(-maxTurns);
+    const maxEntryChars = Number.isFinite(options.maxEntryChars) ? options.maxEntryChars : 280;
+    const currentMessageId = options.currentMessageId || null;
+    const imageDataUrl = options.imageDataUrl || null;
+
+    const truncate = (str) => {
+      const s = String(str || '').trim();
+      if (s.length <= maxEntryChars) return s;
+      return `${s.slice(0, Math.max(0, maxEntryChars - 1)).trimEnd()}…`;
+    };
 
     const messages = [
       { role: 'system', content: systemInstruction }
     ];
 
-    for (const msg of recent) {
+    const isGroup = chatJid.endsWith('@g.us');
+    const cleanCurrent = typeof currentPrompt === 'string' ? currentPrompt.trim() : '';
+    let lastWasCurrent = false;
+
+    for (let i = 0; i < recent.length; i++) {
+      const msg = recent[i];
+      const isLast = i === recent.length - 1;
+
       if (msg.isBot) {
         messages.push({
           role: 'assistant',
-          content: msg.text
+          content: truncate(msg.text)
         });
       } else {
-        // Se for grupo, inclui o nome de quem falou
-        const prefix = chatJid.endsWith('@g.us') ? `[${msg.senderName}]: ` : '';
-        messages.push({
-          role: 'user',
-          content: `${prefix}${msg.text}`
-        });
+        const prefix = isGroup ? `[${msg.senderName}]: ` : '';
+        const matchesCurrent = isLast && Boolean(
+          (currentMessageId && msg.id === currentMessageId) ||
+          (cleanCurrent && msg.text.trim() === cleanCurrent)
+        );
+
+        if (matchesCurrent && cleanCurrent) {
+          lastWasCurrent = true;
+          messages.push({
+            role: 'user',
+            content: buildMultimodalContent(`${prefix}${cleanCurrent}`, imageDataUrl)
+          });
+        } else {
+          messages.push({
+            role: 'user',
+            content: `${prefix}${truncate(msg.text)}`
+          });
+        }
       }
     }
 
-    // Adiciona a mensagem atual se não for repetida
-    if (currentPrompt && (messages.length === 1 || messages[messages.length - 1].content !== currentPrompt)) {
+    // Adiciona a mensagem atual se ainda não estiver representada no último turno
+    if (cleanCurrent && !lastWasCurrent && (messages.length === 1 || messages[messages.length - 1].content !== cleanCurrent)) {
       messages.push({
         role: 'user',
-        content: currentPrompt
+        content: buildMultimodalContent(cleanCurrent, imageDataUrl)
       });
     }
 

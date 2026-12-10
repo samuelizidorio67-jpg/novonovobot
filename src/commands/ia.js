@@ -4,6 +4,7 @@ import { aviso, erro, info, sucesso, uso, grupoApenas, adminOuDonoApenas, estado
 import { getGroupConfig, updateGroupConfig } from '../database/sqlite.js';
 import { isSenderAdminOrOwner } from './admin_extra/warn.js';
 import { getTrocas, registrarTroca, limparTrocas, montarContexto } from '../utils/iaMemory.js';
+import { extractImageTarget, downloadImageAsDataUrl, buildMultimodalContent } from '../utils/visionHelper.js';
 
 // Alguns sites bloqueiam requisições sem cara de navegador.
 const NAVEGADOR = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
@@ -227,15 +228,20 @@ export async function handleIaCommand(sock, msg, args, resolvedSender = null) {
   const from = msg.key.remoteJid;
   const isGroup = from.endsWith('@g.us');
   const sender = resolvedSender || msg.key.participant || msg.key.remoteJid;
-  const question = args.join(' ').trim();
+  const imageTarget = extractImageTarget(msg);
+  let question = args.join(' ').trim();
 
-  if (!question) {
+  if (!question && !imageTarget) {
     const extraGrupo = isGroup
       ? `\nEstado no grupo: *${estado(getGroupConfig(from).ai_chat !== 0)}* (admins: \`/ia on\` ou \`/ia off\`)`
       : '';
     return sock.sendMessage(from, {
-      text: uso('/ia <sua pergunta>', `Exemplo: /ia quais foram as principais notícias de tecnologia hoje?\nPara começar do zero: \`/ia limpar\`${extraGrupo}`)
+      text: uso('/ia <sua pergunta>', `Exemplo: /ia quais foram as principais notícias de tecnologia hoje?\nVocê também pode enviar ou responder uma imagem com \`/ia\`.\nPara começar do zero: \`/ia limpar\`${extraGrupo}`)
     }, { quoted: msg });
+  }
+
+  if (!question && imageTarget) {
+    question = 'Analise e descreva o que aparece nesta imagem.';
   }
 
   // Controle de conversa/IA por grupo (/ia off, /ia on, /ia status)
@@ -299,6 +305,52 @@ export async function handleIaCommand(sock, msg, args, resolvedSender = null) {
 
   const trocasAnteriores = getTrocas(from, sender);
   const contextoAnterior = montarContexto(trocasAnteriores);
+
+  // Fluxo multimodal quando há imagem enviada na legenda ou citada na resposta
+  if (imageTarget?.imageMessage) {
+    await sock.sendMessage(from, {
+      text: '🖼️ Analisando a imagem...'
+    }, { quoted: msg });
+
+    try {
+      const imageDataUrl = await downloadImageAsDataUrl(imageTarget.imageMessage);
+      if (!imageDataUrl) {
+        return sock.sendMessage(from, {
+          text: erro('Não consegui baixar essa imagem para analisar. Tente enviar a foto novamente.')
+        }, { quoted: msg });
+      }
+
+      const promptImagem = (contextoAnterior ? contextoAnterior + '\n\n' : '')
+        + (imageTarget.caption && imageTarget.source === 'quoted'
+          ? `Legenda da imagem: ${imageTarget.caption}\n`
+          : '')
+        + `Pergunta sobre a imagem: ${question}`;
+
+      const answer = await askAiChat([
+        {
+          role: 'system',
+          content: 'Você é a IA de visão e pesquisa do Seiha. Analise a imagem enviada e responda em português do Brasil, de forma clara, direta e útil. Não use Markdown complexo.'
+        },
+        {
+          role: 'user',
+          content: buildMultimodalContent(promptImagem, imageDataUrl)
+        }
+      ], { temperature: 0.3, max_tokens: 450 });
+
+      const resposta = formatarResposta(answer);
+      if (!resposta) throw new Error('A IA devolveu uma resposta vazia.');
+
+      registrarTroca(from, sender, `[imagem] ${question}`, resposta);
+      return sock.sendMessage(from, { text: resposta.slice(0, 4300) }, { quoted: msg });
+    } catch (error) {
+      console.error('Erro no comando /ia (imagem):', error.message);
+      const mensagem = error.status === 429
+        ? aviso('Muitas perguntas em pouco tempo. Aguarde um minuto e tente novamente.')
+        : erro('A IA não conseguiu analisar a imagem agora. Tente novamente em alguns instantes.');
+      return sock.sendMessage(from, { text: mensagem }, { quoted: msg });
+    }
+  }
+
   const consulta = montarConsulta(question, trocasAnteriores);
 
   await sock.sendMessage(from, {

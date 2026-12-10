@@ -39,16 +39,17 @@ export class AIService {
         context.chatJid,
         systemInstruction,
         effectivePrompt,
-        10,
+        6,
         {
           currentMessageId: context.messageId,
+          maxEntryChars: 180,
           imageDataUrl: context.imageDataUrl || null
         }
       );
 
       const response = await askAiChat(messages, {
-        temperature: 0.9,
-        max_tokens: context.imageDataUrl ? 260 : 220
+        temperature: 0.95,
+        max_tokens: context.imageDataUrl ? 220 : 160
       });
 
       if (!response) {

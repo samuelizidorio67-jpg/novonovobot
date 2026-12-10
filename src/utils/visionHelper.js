@@ -74,7 +74,7 @@ async function readStreamToBuffer(stream, maxBytes = MAX_RAW_DOWNLOAD_BYTES) {
   return Buffer.concat(chunks);
 }
 
-async function compressToJpeg(rawBuffer, { maxDimension = 1024, quality = 78 } = {}) {
+async function compressToJpeg(rawBuffer, { maxDimension = 768, quality = 75 } = {}) {
   try {
     const { default: sharp } = await import('sharp');
     let out = await sharp(rawBuffer)
@@ -112,8 +112,8 @@ async function compressToJpeg(rawBuffer, { maxDimension = 1024, quality = 78 } =
  * Retorna null em caso de erro de download sem derrubar o fluxo da conversa.
  */
 export async function downloadImageAsDataUrl(imageMessage, {
-  maxDimension = 1024,
-  quality = 78,
+  maxDimension = 768,
+  quality = 75,
   downloadFn = downloadContentFromMessage
 } = {}) {
   if (!imageMessage || typeof imageMessage !== 'object') return null;

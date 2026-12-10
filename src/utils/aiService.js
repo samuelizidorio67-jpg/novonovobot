@@ -11,7 +11,53 @@ export const GROQ_MODEL = 'qwen/qwen3.8-27b';
 // O plano gratuito da Groq limita 1000 tokens de saída por minuto.
 // Pedir mais que isso faz a requisição inteira ser recusada.
 const LIMITE_SAIDA_GROQ = 900;
+const MIN_COOLDOWN_MS = 1500;
+const MAX_COOLDOWN_MS = 5 * 60 * 1000;
+const DEFAULT_429_COOLDOWN_MS = 30 * 1000;
 const MAX_SHORT_RETRY_WAIT_MS = 6000;
+
+// Rastreia cooldown por chave Groq após 429/401/403 para pular direto para uma chave saudável
+const groqKeyCooldowns = new Map();
+
+export function resetGroqKeyCooldowns() {
+  groqKeyCooldowns.clear();
+}
+
+function mascararChave(chave) {
+  if (!chave || chave.length < 8) return '***';
+  return `...${chave.slice(-5)}`;
+}
+
+function parseChavesEnv(...valores) {
+  const out = [];
+  for (const raw of valores) {
+    if (!raw || typeof raw !== 'string') continue;
+    for (const part of raw.split(/[,;\r\n\s]+/)) {
+      const clean = part.trim();
+      if (clean && !out.includes(clean)) out.push(clean);
+    }
+  }
+  return out;
+}
+
+/**
+ * Retorna a lista ordenada e sem duplicatas de chaves Groq configuradas
+ * (aceita AI_API_KEY, AI_API_KEYS, GROQ_API_KEY e GROQ_API_KEYS separadas por vírgula/linha)
+ * acrescida da chave reserva ao final.
+ */
+export function getConfiguredGroqKeys() {
+  const todas = parseChavesEnv(
+    process.env.AI_API_KEY,
+    process.env.AI_API_KEYS,
+    process.env.GROQ_API_KEY,
+    process.env.GROQ_API_KEYS
+  );
+  const groqKeys = todas.filter((k) => k.startsWith('gsk_'));
+  if (!groqKeys.includes(FALLBACK_GROQ_KEY)) {
+    groqKeys.push(FALLBACK_GROQ_KEY);
+  }
+  return groqKeys;
+}
 
 function limparTagsDePensamento(texto) {
   if (!texto) return '';
@@ -63,11 +109,10 @@ function montarPayloadGroq(messages, options, maxTokens) {
 }
 
 /**
- * Chama a Groq (exclusivamente qwen/qwen3.8-27b) com teto de tokens seguro,
- * retry automático em 400 de tamanho/OTPM, retry em resposta vazia e espera curta
- * em rajadas de 429 (TPM).
+ * Chama o qwen/qwen3.8-27b com uma chave Groq específica, tratando limite de tamanho (400 OTPM)
+ * e resposta vazia (retry único com margem de 350 tokens).
  */
-async function chamarGroq(apiKey, messages, options = {}) {
+async function chamarGroqComChave(apiKey, messages, options = {}) {
   const temImagem = Array.isArray(messages) && messages.some((m) => Array.isArray(m?.content));
   const timeoutMs = temImagem ? 30000 : 15000;
 
@@ -84,7 +129,6 @@ async function chamarGroq(apiKey, messages, options = {}) {
   );
 
   const maxTokens = tokensSeguros(options.max_tokens);
-  const maxWait = Number.isFinite(options.maxRetryWaitMs) ? options.maxRetryWaitMs : MAX_SHORT_RETRY_WAIT_MS;
 
   const executar = async (tokens) => {
     const res = await enviar(tokens);
@@ -113,49 +157,115 @@ async function chamarGroq(apiKey, messages, options = {}) {
       return await executar(300);
     }
 
-    if (status === 429) {
-      const waitMs = parseRetryAfterMs(err);
-      if (waitMs !== null && waitMs > 0 && waitMs <= maxWait) {
-        const delayMs = Math.min(maxWait, Math.max(250, waitMs + 200));
-        console.warn(`⚠️ Groq API (Qwen 3.8 27B) em rajada 429. Aguardando ${delayMs}ms para tentar novamente...`);
-        await new Promise((resolve) => setTimeout(resolve, delayMs));
-        return await executar(maxTokens);
-      }
-    }
-
     throw err;
   }
 }
 
 /**
+ * Tenta as chaves Groq configuradas em rotação automática (sempre no qwen/qwen3.8-27b).
+ * Pula chaves em cooldown de 429 e faz 1 retry curto se todas estiverem apenas em rajada TPM.
+ */
+async function chamarGroqRotacionandoChaves(groqKeys, messages, options = {}) {
+  const now = Date.now();
+  let lastStatus;
+  let shortestCooldown = null;
+  const maxWait = Number.isFinite(options.maxRetryWaitMs) ? options.maxRetryWaitMs : MAX_SHORT_RETRY_WAIT_MS;
+
+  const tentarChave = async (key, idx) => {
+    const label = groqKeys.length > 1 ? `chave #${idx + 1} (${mascararChave(key)})` : 'Qwen 3.8 27B';
+    try {
+      const content = await chamarGroqComChave(key, messages, options);
+      if (content) {
+        groqKeyCooldowns.delete(key);
+        return content;
+      }
+      console.warn(`⚠️ Groq API (${label}) devolveu resposta vazia.`);
+      return null;
+    } catch (err) {
+      const status = err.response?.status;
+      if (status) lastStatus = status;
+
+      if (status === 429) {
+        const parsedMs = parseRetryAfterMs(err);
+        const rawWaitMs = parsedMs !== null ? parsedMs : DEFAULT_429_COOLDOWN_MS;
+        const cooldownMs = Math.max(MIN_COOLDOWN_MS, Math.min(rawWaitMs, MAX_COOLDOWN_MS));
+        groqKeyCooldowns.set(key, { until: Date.now() + cooldownMs, rawWaitMs });
+        if (!shortestCooldown || rawWaitMs < shortestCooldown.waitMs) {
+          shortestCooldown = { key, idx, waitMs: rawWaitMs };
+        }
+      } else if (status === 401 || status === 403) {
+        groqKeyCooldowns.set(key, { until: Date.now() + MAX_COOLDOWN_MS, rawWaitMs: MAX_COOLDOWN_MS });
+      }
+
+      console.warn(`⚠️ Groq API (${label}) falhou: ${err.response?.data?.error?.message || err.message}`);
+      return null;
+    }
+  };
+
+  for (let i = 0; i < groqKeys.length; i++) {
+    const key = groqKeys[i];
+    const cd = groqKeyCooldowns.get(key);
+    if (cd && cd.until > now) {
+      const remaining = cd.until - now;
+      if (!shortestCooldown || remaining < shortestCooldown.waitMs) {
+        shortestCooldown = { key, idx: i, waitMs: remaining };
+      }
+      continue;
+    }
+
+    const content = await tentarChave(key, i);
+    if (content) {
+      return { content, status: 200 };
+    }
+  }
+
+  // Se todas as chaves estiverem em 429 curto (rajada de TPM), aguarda brevemente e tenta uma vez
+  if (shortestCooldown && shortestCooldown.waitMs > 0 && shortestCooldown.waitMs <= maxWait) {
+    const delayMs = Math.min(maxWait, Math.max(250, shortestCooldown.waitMs + 200));
+    console.warn(`⚠️ Groq API (Qwen 3.8 27B) em rajada 429. Aguardando ${delayMs}ms para tentar novamente...`);
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    const retryContent = await tentarChave(shortestCooldown.key, shortestCooldown.idx);
+    if (retryContent) {
+      return { content: retryContent, status: 200 };
+    }
+  }
+
+  return { content: null, status: lastStatus || 429 };
+}
+
+/**
  * Envia uma conversa multi-turn completa para a IA (Groq / OpenAI / OpenRouter)
- * @param {Array<{role: string, content: string}>} messages Array de mensagens
+ * @param {Array<{role: string, content: string|Array}>} messages Array de mensagens
  * @param {Object} options Configurações adicionais
  * @returns {Promise<string>} Resposta gerada
  */
 export async function askAiChat(messages, options = {}) {
-  const envKey = process.env.AI_API_KEY;
-  const apiKey = (envKey && envKey.trim()) ? envKey.trim() : FALLBACK_GROQ_KEY;
-
   if (!Array.isArray(messages) || messages.length === 0) {
     throw new Error('Array de mensagens vazio para askAiChat.');
   }
 
+  const allEnvKeys = parseChavesEnv(
+    process.env.AI_API_KEY,
+    process.env.AI_API_KEYS,
+    process.env.GROQ_API_KEY,
+    process.env.GROQ_API_KEYS
+  );
+  const groqKeys = getConfiguredGroqKeys();
+  const openAiKey = allEnvKeys.find((k) => k.startsWith('sk-') && !k.startsWith('sk-or-'));
+  const openRouterKey = allEnvKeys.find((k) => k.startsWith('sk-or-'));
+  const hasExplicitNonGroq = Boolean(openAiKey || openRouterKey) && !allEnvKeys.some((k) => k.startsWith('gsk_'));
+
   let statusFinal;
 
-  // 1. Prioridade máxima: Groq (exclusivamente Qwen 3.8 27B)
-  if (apiKey.startsWith('gsk_')) {
-    try {
-      const content = await chamarGroq(apiKey, messages, options);
-      if (content) return content;
-    } catch (err) {
-      statusFinal = err.response?.status;
-      console.warn(`⚠️ Groq API (Qwen 3.8 27B) falhou: ${err.response?.data?.error?.message || err.message}`);
-    }
+  // 1. Prioridade máxima: Groq (exclusivamente Qwen 3.8 27B, com rotação automática entre chaves)
+  if (!hasExplicitNonGroq) {
+    const groqRes = await chamarGroqRotacionandoChaves(groqKeys, messages, options);
+    if (groqRes.content) return groqRes.content;
+    if (groqRes.status) statusFinal = groqRes.status;
   }
 
-  // 2. OpenAI oficial (se a chave for sk-proj- ou sk-)
-  if (apiKey.startsWith('sk-') && !apiKey.startsWith('sk-or-')) {
+  // 2. OpenAI oficial (se configurada)
+  if (openAiKey) {
     try {
       const res = await axios.post(
         'https://api.openai.com/v1/chat/completions',
@@ -166,7 +276,7 @@ export async function askAiChat(messages, options = {}) {
         },
         {
           headers: {
-            'Authorization': `Bearer ${apiKey}`,
+            'Authorization': `Bearer ${openAiKey}`,
             'Content-Type': 'application/json'
           },
           timeout: 15000
@@ -181,8 +291,8 @@ export async function askAiChat(messages, options = {}) {
     }
   }
 
-  // 3. OpenRouter API
-  if (apiKey.startsWith('sk-or-')) {
+  // 3. OpenRouter API (se configurada)
+  if (openRouterKey) {
     try {
       const res = await axios.post(
         'https://openrouter.ai/api/v1/chat/completions',
@@ -192,7 +302,7 @@ export async function askAiChat(messages, options = {}) {
         },
         {
           headers: {
-            'Authorization': `Bearer ${apiKey}`,
+            'Authorization': `Bearer ${openRouterKey}`,
             'Content-Type': 'application/json'
           },
           timeout: 15000
@@ -207,17 +317,11 @@ export async function askAiChat(messages, options = {}) {
     }
   }
 
-  // 4. Fallback final pela chave reserva da Groq (exclusivamente Qwen 3.8 27B) — só se ainda não foi usada acima.
-  const chaveReservaJaUsada = apiKey === FALLBACK_GROQ_KEY;
-
-  if (!chaveReservaJaUsada) {
-    try {
-      const content = await chamarGroq(FALLBACK_GROQ_KEY, messages, options);
-      if (content) return content;
-    } catch (err) {
-      statusFinal = err.response?.status;
-      console.warn('⚠️ Groq Fallback (Qwen 3.8 27B) falhou:', err.response?.data?.error?.message || err.message);
-    }
+  // 4. Fallback pela Groq (exclusivamente Qwen 3.8 27B) se a chave principal era OpenAI/OpenRouter
+  if (hasExplicitNonGroq) {
+    const fallbackRes = await chamarGroqRotacionandoChaves(groqKeys, messages, options);
+    if (fallbackRes.content) return fallbackRes.content;
+    if (fallbackRes.status) statusFinal = fallbackRes.status;
   }
 
   const falha = new Error('Não foi possível obter resposta da Inteligência Artificial no momento.');

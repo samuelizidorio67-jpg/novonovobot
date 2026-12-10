@@ -4,7 +4,8 @@ import { handleMessages } from '../src/messageHandler.js';
 import { AutoReply } from '../src/interaction/AutoReply.js';
 import { AIService } from '../src/interaction/AIService.js';
 import { conversationMemory } from '../src/interaction/ConversationMemory.js';
-import { askAiChat, GROQ_MODEL } from '../src/utils/aiService.js';
+import { askAiChat, GROQ_MODEL, resetGroqKeyCooldowns, getConfiguredGroqKeys } from '../src/utils/aiService.js';
+import { PersonalityManager } from '../src/interaction/PersonalityManager.js';
 import queueManager from '../src/queue/QueueManager.js';
 import { updateGroupConfig } from '../src/database/sqlite.js';
 
@@ -22,10 +23,16 @@ const origPost = axios.post;
 const origMin = queueManager.minDelay;
 const origMax = queueManager.maxDelay;
 const origApiKey = process.env.AI_API_KEY;
+const origApiKeys = process.env.AI_API_KEYS;
+const origGroqKey = process.env.GROQ_API_KEY;
+const origGroqKeys = process.env.GROQ_API_KEYS;
 
 queueManager.minDelay = 0;
 queueManager.maxDelay = 0;
 process.env.AI_API_KEY = '';
+process.env.AI_API_KEYS = '';
+process.env.GROQ_API_KEY = '';
+process.env.GROQ_API_KEYS = '';
 
 try {
   await updateGroupConfig(GROUP_JID, { ai_chat: 1 });
@@ -58,11 +65,79 @@ try {
     };
 
     await assert.rejects(
-      () => askAiChat([{ role: 'user', content: 'oi' }], { temperature: 0.9, max_tokens: 220 }),
+      () => askAiChat([{ role: 'user', content: 'oi' }], { temperature: 0.9, max_tokens: 160 }),
       (err) => err.status === 429
     );
     assert.deepStrictEqual(calledModels, ['qwen/qwen3.8-27b'], 'Deve usar exclusivamente qwen/qwen3.8-27b sem cair para outros modelos');
     assert.strictEqual(payloads[0].reasoning_effort, 'none', 'qwen/qwen3.8-27b deve usar reasoning_effort: none para não desperdiçar tokens');
+    resetGroqKeyCooldowns();
+  }
+
+  // 1A-bis. Rotação automática entre múltiplas chaves Groq (AI_API_KEY separadas por vírgula)
+  //         sempre no qwen/qwen3.8-27b, pulando chave em cooldown de 429!
+  {
+    resetGroqKeyCooldowns();
+    process.env.AI_API_KEY = 'gsk_chave_primaria_111111, gsk_chave_secundaria_222222';
+    const keysList = getConfiguredGroqKeys();
+    assert.strictEqual(keysList[0], 'gsk_chave_primaria_111111');
+    assert.strictEqual(keysList[1], 'gsk_chave_secundaria_222222');
+    assert.ok(keysList.length >= 3, 'Deve incluir as chaves configuradas + chave reserva sem duplicar');
+
+    const usedAuths = [];
+    axios.post = async (url, body, config) => {
+      assert.strictEqual(body.model, 'qwen/qwen3.8-27b', 'Rotação deve manter exclusivamente qwen/qwen3.8-27b');
+      const auth = config?.headers?.Authorization || '';
+      usedAuths.push(auth);
+
+      if (auth.includes('gsk_chave_primaria_111111')) {
+        const err = new Error('Request failed with status code 429');
+        err.response = {
+          status: 429,
+          headers: {},
+          data: {
+            error: {
+              message: 'Rate limit reached for model `qwen/qwen3.8-27b` on tokens per day (TPD). Please try again in 5m10s.',
+              code: 'rate_limit_exceeded'
+            }
+          }
+        };
+        throw err;
+      }
+
+      return {
+        data: {
+          choices: [{ finish_reason: 'stop', message: { content: 'fala mermão, chave 2 na área kkk' } }]
+        }
+      };
+    };
+
+    const r1 = await askAiChat([{ role: 'user', content: 'salve' }], { temperature: 0.9, max_tokens: 160 });
+    assert.strictEqual(r1, 'fala mermão, chave 2 na área kkk', 'Deve rotacionar automaticamente para a 2ª chave Groq quando a 1ª bater 429');
+    assert.deepStrictEqual(usedAuths, [
+      'Bearer gsk_chave_primaria_111111',
+      'Bearer gsk_chave_secundaria_222222'
+    ]);
+
+    // Próxima chamada enquanto chave 1 está em cooldown deve ir direto para chave 2 sem desperdiçar chamada na chave 1
+    usedAuths.length = 0;
+    const r2 = await askAiChat([{ role: 'user', content: 'e ai' }], { temperature: 0.9, max_tokens: 160 });
+    assert.strictEqual(r2, 'fala mermão, chave 2 na área kkk');
+    assert.deepStrictEqual(usedAuths, ['Bearer gsk_chave_secundaria_222222'], 'Deve pular chave em cooldown 429 direto para a chave saudável');
+
+    process.env.AI_API_KEY = '';
+    resetGroqKeyCooldowns();
+  }
+
+  // 1A-ter. Prompt da personalidade deve manter glossário de gírias e continuar compacto (< 1600 chars)
+  {
+    const sysPrompt = PersonalityManager.getSystemInstruction({
+      groupName: 'Resenha',
+      userName: 'Pedro',
+      userFacts: ['Time do coração: Bahia']
+    });
+    assert.ok(sysPrompt.length < 1600, `System prompt deve continuar enxuto para economizar tokens (atual: ${sysPrompt.length} chars)`);
+    assert.ok(sysPrompt.includes('Seiha') && sysPrompt.includes('Pedro') && sysPrompt.includes('Bahia'));
+    assert.ok(sysPrompt.includes('lá ele') && sysPrompt.includes('barril') && sysPrompt.includes('tankar'), 'Deve conter glossário de gírias BR/BA/internet');
   }
 
   // 1B. Se qwen/qwen3.8-27b devolver content vazio em 220 tokens, tenta 1x com 350 tokens no mesmo modelo
@@ -96,6 +171,7 @@ try {
 
   // 1C. Em 429 curto (rajada TPM <= 6s), aguarda brevemente e tenta novamente no qwen/qwen3.8-27b
   {
+    resetGroqKeyCooldowns();
     let totalCalls = 0;
     axios.post = async (url, body) => {
       totalCalls++;
@@ -128,6 +204,7 @@ try {
 
   // 1D. Fluxo ponta a ponta: AutoReply -> AIService -> askAiChat com quotedText e paused quando falha
   {
+    resetGroqKeyCooldowns();
     let capturedMessages = null;
     axios.post = async (url, body) => {
       assert.strictEqual(body.model, 'qwen/qwen3.8-27b');
@@ -178,6 +255,7 @@ try {
     assert.ok(lastUserMsg.content.includes('98% corno'), 'Deve incluir o texto citado quando a msg do bot não estava no histórico recente');
 
     // Quando a API falha, deve limpar presença ('paused') e não travar em 'composing'
+    resetGroqKeyCooldowns();
     presences.length = 0;
     axios.post = async () => {
       const err = new Error('503 Service Unavailable');
@@ -469,5 +547,9 @@ try {
   queueManager.minDelay = origMin;
   queueManager.maxDelay = origMax;
   process.env.AI_API_KEY = origApiKey;
+  process.env.AI_API_KEYS = origApiKeys;
+  process.env.GROQ_API_KEY = origGroqKey;
+  process.env.GROQ_API_KEYS = origGroqKeys;
+  resetGroqKeyCooldowns();
   await updateGroupConfig(GROUP_JID, { ai_chat: 1 });
 }

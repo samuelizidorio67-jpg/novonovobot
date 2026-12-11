@@ -1,7 +1,7 @@
 /**
  * AutoReply.js
- * Gerencia respostas automáticas em grupos apenas quando o bot é mencionado
- * ou respondido diretamente.
+ * Gerencia respostas automáticas em grupos (quando mencionado ou respondido)
+ * e em conversas privadas (PV).
  */
 
 import { jidNormalizedUser } from '@whiskeysockets/baileys';
@@ -15,6 +15,7 @@ import { getGroupConfig } from '../database/sqlite.js';
 import queueManager, { getBrazilianPhoneVariant } from '../queue/QueueManager.js';
 
 const botLidsBySock = new WeakMap();
+const PV_MAX_MESSAGE_AGE_MS = 10 * 60 * 1000; // Evita responder histórico antigo vindo via sync/append no PV
 
 function normJid(jid) {
   if (!jid || typeof jid !== 'string') return '';
@@ -27,6 +28,34 @@ function normJid(jid) {
 
 function isPhoneJid(jid) {
   return typeof jid === 'string' && (jid.endsWith('@s.whatsapp.net') || jid.endsWith('@c.us'));
+}
+
+function isPrivateChatJid(jid) {
+  return typeof jid === 'string' && (
+    jid.endsWith('@s.whatsapp.net') ||
+    jid.endsWith('@c.us') ||
+    jid.endsWith('@lid')
+  );
+}
+
+function extractTimestampMs(rawTs) {
+  if (rawTs === undefined || rawTs === null) return null;
+  let num;
+  if (typeof rawTs === 'number') {
+    num = rawTs;
+  } else if (typeof rawTs === 'bigint') {
+    num = Number(rawTs);
+  } else if (typeof rawTs === 'string') {
+    num = Number(rawTs);
+  } else if (typeof rawTs === 'object') {
+    if (typeof rawTs.toNumber === 'function') {
+      num = rawTs.toNumber();
+    } else if (Number.isFinite(rawTs.low)) {
+      num = rawTs.low;
+    }
+  }
+  if (!Number.isFinite(num) || num <= 0) return null;
+  return num > 1e12 ? num : num * 1000;
 }
 
 function getSockBotLids(sock) {
@@ -60,22 +89,38 @@ export class AutoReply {
    * @param {Object} sock Instância do Baileys
    * @param {Object} msg Objeto da mensagem Baileys
    * @param {string} text Texto limpo da mensagem
+   * @param {Object} options Opções extras ({ chatJid, sender })
    * @returns {Promise<boolean>} True se respondeu, false caso contrário
    */
-  static async processMessage(sock, msg, text) {
+  static async processMessage(sock, msg, text, options = {}) {
+    if (msg?.key?.fromMe) return false;
+    if (msg?.key?.id && queueManager.isBotMessageId(msg.key.id)) return false;
+
     const hasText = Boolean(text && text.trim());
     const directImage = hasDirectImage(msg);
     if (!hasText && !directImage) return false;
 
-    const from = msg.key.remoteJid;
+    const from = options.chatJid || msg?.key?.remoteJid;
+    if (!from) return false;
+
     const isGroup = from.endsWith('@g.us');
+    const isPrivate = !isGroup && isPrivateChatJid(from);
+    if (!isGroup && !isPrivate) return false;
+
+    // Ignora mensagens muito antigas no PV (ex.: sincronização/append de histórico ao reconectar)
+    if (isPrivate) {
+      const tsMs = extractTimestampMs(msg?.messageTimestamp);
+      if (tsMs !== null && Date.now() - tsMs > PV_MAX_MESSAGE_AGE_MS) {
+        return false;
+      }
+    }
 
     // Respeita /ia off no grupo: o bot para de conversar e não responde menções/citações
     if (isGroup && getGroupConfig(from).ai_chat === 0) {
       return false;
     }
 
-    const sender = msg.key.participant || msg.key.remoteJid;
+    const sender = options.sender || (isGroup ? (msg.key.participant || from) : from);
     const userName = msg.pushName || sender.split('@')[0];
 
     // Registra a mensagem no aprendizado de fatos (apenas quando há texto)
@@ -173,8 +218,8 @@ export class AutoReply {
 
     const isMentioned = isMentionedByName || isMentionedByJid;
 
-    // Responde apenas em grupos quando mencionado ou citado diretamente (nunca no PV nem por palavras soltas)
-    if (isGroup && (isMentioned || isReplyingToBot)) {
+    // Responde no PV diretamente, ou em grupos quando mencionado/citado
+    if (isPrivate || (isGroup && (isMentioned || isReplyingToBot))) {
       let cleanPrompt = safeText
         .replace(/@(seiha|whatsappautomationbot|automationbot)\b/gi, '');
       for (const num of botPhoneNums) {
@@ -205,8 +250,15 @@ export class AutoReply {
           : 'Olá!';
       }
 
-      const quotedText = isReplyingToBot ? extractQuotedText(contextInfo?.quotedMessage) : '';
-      const context = await ContextManager.buildContext(sock, msg, null, { quotedText, imageDataUrl });
+      const rawQuotedText = extractQuotedText(contextInfo?.quotedMessage);
+      const quotedText = (isReplyingToBot || isPrivate) ? rawQuotedText : '';
+      const context = await ContextManager.buildContext(sock, msg, null, {
+        chatJid: from,
+        sender,
+        quotedText,
+        quotedFromBot: isReplyingToBot,
+        imageDataUrl
+      });
       const replyText = await AIService.generateReply(context, cleanPrompt);
 
       if (replyText) {
@@ -215,7 +267,13 @@ export class AutoReply {
           sentMsg = await sock.sendMessage(from, { text: replyText }, { quoted: msg });
         } catch (sendErr) {
           console.warn(`⚠️ [AutoReply] Falha ao responder citando mensagem em ${from} (${sendErr?.message || sendErr}); tentando envio direto.`);
-          sentMsg = await sock.sendMessage(from, { text: replyText });
+          try {
+            sentMsg = await sock.sendMessage(from, { text: replyText });
+          } catch (fallbackErr) {
+            console.error(`❌ [AutoReply] Falha ao enviar resposta em ${from}:`, fallbackErr?.message || fallbackErr);
+            await sock.sendPresenceUpdate?.('paused', from).catch(() => {});
+            return false;
+          }
         }
 
         if (sentMsg?.key?.id) {

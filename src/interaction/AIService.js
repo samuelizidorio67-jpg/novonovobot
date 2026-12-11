@@ -20,6 +20,7 @@ export class AIService {
       const charInfo = QUINTUPLETS.padrao;
 
       const systemInstruction = PersonalityManager.getSystemInstruction({
+        isGroup: context.isGroup,
         groupName: context.groupName,
         userName: context.userName,
         userFacts: context.userFacts
@@ -31,7 +32,10 @@ export class AIService {
         const lastBotMsg = [...rawHistory].reverse().find((m) => m.isBot);
         const quotedSnippet = context.quotedText.slice(0, 140).trim();
         if (quotedSnippet && (!lastBotMsg || !lastBotMsg.text.includes(quotedSnippet.slice(0, 40)))) {
-          effectivePrompt = `(respondendo à sua mensagem "${quotedSnippet}") ${userPrompt}`;
+          const quotePrefix = context.quotedFromBot === false
+            ? `(citando a mensagem "${quotedSnippet}")`
+            : `(respondendo à sua mensagem "${quotedSnippet}")`;
+          effectivePrompt = `${quotePrefix} ${userPrompt}`;
         }
       }
 

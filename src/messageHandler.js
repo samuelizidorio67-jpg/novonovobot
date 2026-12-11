@@ -119,7 +119,7 @@ function cacheMessage(from, msg) {
 
 export async function handleMessages(rawSock, msg) {
   const rawFrom = msg.key?.remoteJid;
-  if (!rawFrom || rawFrom === 'status@broadcast') return;
+  if (!rawFrom || rawFrom === 'status@broadcast' || rawFrom.endsWith('@broadcast') || rawFrom.endsWith('@newsletter')) return;
 
   const isGroup = rawFrom.endsWith('@g.us');
   let from = rawFrom;
@@ -307,10 +307,14 @@ export async function handleMessages(rawSock, msg) {
   }
 
   // Permitir comandos populares no privado mesmo se digitados sem a barra "/"
+  // Apenas quando for o comando isolado (ou "menu <categoria>"), para não interceptar conversa normal no PV.
   if (!isGroup && body && !body.startsWith(prefix)) {
-    const firstWord = body.toLowerCase().trim().split(/\s+/)[0];
-    if (['menu', 'help', 'ajuda', 'perfil', 'ping'].includes(firstWord)) {
-      body = prefix + body.trim();
+    const trimmed = body.trim();
+    const parts = trimmed.toLowerCase().split(/\s+/);
+    if (parts.length === 1 && ['menu', 'help', 'perfil', 'ping'].includes(parts[0])) {
+      body = prefix + trimmed;
+    } else if (parts[0] === 'menu' && parts.length >= 2 && encontrarCategoriaMenu(parts.slice(1).join(' '))) {
+      body = prefix + trimmed;
     }
   }
 
@@ -369,8 +373,8 @@ export async function handleMessages(rawSock, msg) {
   }
 
   if (!body.startsWith(prefix)) {
-    // Processar resposta automática/menção/saudação espontânea e memória
-    await AutoReply.processMessage(sock, msg, body);
+    // Processar resposta automática (PV direto ou menção/citação em grupo) e memória
+    await AutoReply.processMessage(sock, msg, body, { chatJid: from, sender });
     return;
   }
 

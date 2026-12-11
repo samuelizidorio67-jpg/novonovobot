@@ -175,9 +175,9 @@ export class ContextManager {
    * @returns {Object} Dados completos de contexto
    */
   static async buildContext(sock, msg, groupName = null, extra = {}) {
-    const from = msg.key.remoteJid;
+    const from = extra.chatJid || msg.key.remoteJid;
     const isGroup = from.endsWith('@g.us');
-    const sender = msg.key.participant || msg.key.remoteJid;
+    const sender = extra.sender || (isGroup ? (msg.key.participant || from) : from);
     const userName = msg.pushName || sender.split('@')[0];
 
     let finalGroupName = groupName;
@@ -216,6 +216,7 @@ export class ContextManager {
       history: formattedHistory,
       userFacts,
       ...(extra.quotedText ? { quotedText: extra.quotedText } : {}),
+      ...(typeof extra.quotedFromBot === 'boolean' ? { quotedFromBot: extra.quotedFromBot } : {}),
       ...(extra.imageDataUrl ? { imageDataUrl: extra.imageDataUrl } : {})
     };
   }

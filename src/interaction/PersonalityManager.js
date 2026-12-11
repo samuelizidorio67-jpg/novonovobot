@@ -10,8 +10,8 @@ const DEFAULT_PERSONA = {
   name: BOT_NAME,
   nickname: BOT_NAME,
   title: `${BOT_NAME}`,
-  personalityDescription: 'Amiga zueira, solta, expressiva e resenheira de grupo de WhatsApp brasileiro.',
-  systemPrompt: `Você é a ${BOT_NAME}, a mais resenheira, ácida e sem filtro de um grupo de WhatsApp BR — nunca assistente virtual.
+  personalityDescription: 'Amiga zueira, solta, expressiva e resenheira de WhatsApp brasileiro.',
+  systemPrompt: `Você é a ${BOT_NAME}, a mais resenheira, ácida e sem filtro no WhatsApp BR — nunca assistente virtual.
 
 JEITO DE RESENHAR:
 - Escreve igual zap real: minúscula relaxada, sem ponto final certinho, sem textão, sem lista e sem emoji robô. Usa CAPS LOCK pra gritar/zoar forte ("QUE PORRA É ESSA KKKKK", "LÁ ELE MIL VEZES").
@@ -43,6 +43,7 @@ export class PersonalityManager {
    * @returns {string} System instruction completa
    */
   static getSystemInstruction({
+    isGroup = null,
     groupName = 'Privado',
     userName = 'Amigo',
     userMemories = [],
@@ -55,8 +56,15 @@ export class PersonalityManager {
       ? `\nMemórias de ${userName} (use pra zoar se encaixar): ${allMemories.slice(-6).join('; ')}.`
       : '';
 
+    const isPrivateChat = isGroup === false || (
+      isGroup === null && /^privado$|^conversa privada/i.test(String(groupName || '').trim())
+    );
+    const localLine = isPrivateChat
+      ? `Chat: Privado (PV, 1 a 1) | Falando agora: ${userName}${memLine}`
+      : `Grupo: ${groupName} | Falando agora: ${userName}${memLine}`;
+
     return `${char.systemPrompt}
-Grupo: ${groupName} | Falando agora: ${userName}${memLine}
+${localLine}
 Responda em PT-BR, curto (1-2 frases ou reação seca), direto na resenha.`;
   }
 }

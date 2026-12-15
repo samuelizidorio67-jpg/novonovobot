@@ -140,18 +140,32 @@ async function createRoundedMaskFile(size) {
  * ampliado e desfocado, centraliza a mídia original sem cortes e recorta os cantos
  * pela máscara informada no input 1.
  */
-function buildBlurStickerFilter({ size, fps = null, blurRadius = 18 }) {
+function buildBlurStickerFilter({ size, fps = null, blurRadius = 18, bgFps = null }) {
   const prepSteps = [];
   if (fps) {
     prepSteps.push(`fps=${fps}`);
   }
   prepSteps.push('setsar=1');
 
+  const throttleBg = Boolean(fps && bgFps && bgFps < fps);
+  const bgSteps = [];
+  if (throttleBg) {
+    bgSteps.push(`fps=${bgFps}`);
+  }
+  bgSteps.push(
+    `scale=${size}:${size}:force_original_aspect_ratio=increase`,
+    `crop=${size}:${size}:(iw-${size})/2:(ih-${size})/2`,
+    `boxblur=${blurRadius}:2`
+  );
+  if (throttleBg) {
+    bgSteps.push(`fps=${fps}`);
+  }
+
   return [
     `[0:v]${prepSteps.join(',')},split=2[bg_src][fg_src]`,
-    `[bg_src]scale=${size}:${size}:force_original_aspect_ratio=increase,crop=${size}:${size}:(iw-${size})/2:(ih-${size})/2,boxblur=${blurRadius}:2[bg]`,
-    `[fg_src]scale=${size}:${size}:force_original_aspect_ratio=decrease[fg]`,
-    '[bg][fg]overlay=(W-w)/2:(H-h)/2:format=auto,format=rgba[comp]',
+    `[bg_src]${bgSteps.join(',')}[bg]`,
+    `[fg_src]scale=${size}:${size}:force_original_aspect_ratio=decrease:flags=lanczos[fg]`,
+    `[bg][fg]overlay=(W-w)/2:(H-h)/2:format=auto${throttleBg ? ':eof_action=repeat' : ''},format=rgba[comp]`,
     '[1:v]format=gray[alpha]',
     `[comp][alpha]alphamerge${fps ? '=shortest=1' : ''}`
   ].join(';');
@@ -168,8 +182,15 @@ function isAnimatedWebpBuffer(buf) {
   );
 }
 
+function estimateNextPassBytes(prevBytes, prevPass, nextPass) {
+  const sizeRatio = Math.pow(nextPass.size / prevPass.size, 1.5);
+  const fpsRatio = nextPass.fps / prevPass.fps;
+  const qRatio = Math.pow((nextPass.qscale + 20) / (prevPass.qscale + 20), 0.55);
+  return prevBytes * sizeRatio * fpsRatio * qRatio;
+}
+
 /**
- * Seleciona a sequência de perfis de compressão priorizando 30 fps em todo o vídeo
+ * Seleciona a sequência de perfis de compressão priorizando 30 fps com máxima nitidez
  * conforme a duração efetiva, mantendo o WebP animado abaixo de 490 KB.
  * @param {number} effectiveSeconds
  * @returns {Array<{ size: number, fps: number, qscale: number }>}
@@ -177,43 +198,44 @@ function isAnimatedWebpBuffer(buf) {
 function selectAnimatedStickerPasses(effectiveSeconds) {
   if (effectiveSeconds <= 6.5) {
     return [
-      { size: 512, fps: 30, qscale: 45 },
+      { size: 512, fps: 30, qscale: 55 },
+      { size: 448, fps: 30, qscale: 42 },
       { size: 384, fps: 30, qscale: 35 },
-      { size: 320, fps: 30, qscale: 25 },
-      { size: 256, fps: 30, qscale: 20 },
-      { size: 224, fps: 30, qscale: 15 },
-      { size: 256, fps: 24, qscale: 18 }
+      { size: 320, fps: 30, qscale: 28 },
+      { size: 256, fps: 30, qscale: 22 },
+      { size: 256, fps: 24, qscale: 20 }
     ];
   }
 
   if (effectiveSeconds <= 11.5) {
     return [
-      { size: 512, fps: 30, qscale: 35 },
-      { size: 320, fps: 30, qscale: 22 },
-      { size: 256, fps: 30, qscale: 18 },
-      { size: 224, fps: 30, qscale: 15 },
-      { size: 192, fps: 30, qscale: 12 },
-      { size: 192, fps: 24, qscale: 12 },
-      { size: 192, fps: 18, qscale: 10 }
+      { size: 512, fps: 30, qscale: 45 },
+      { size: 384, fps: 30, qscale: 32 },
+      { size: 320, fps: 30, qscale: 26 },
+      { size: 256, fps: 30, qscale: 22 },
+      { size: 224, fps: 30, qscale: 18 },
+      { size: 192, fps: 30, qscale: 14 },
+      { size: 192, fps: 24, qscale: 14 }
     ];
   }
 
   return [
-    { size: 512, fps: 30, qscale: 30 },
-    { size: 256, fps: 30, qscale: 15 },
-    { size: 192, fps: 30, qscale: 10 },
-    { size: 160, fps: 30, qscale: 8 },
-    { size: 160, fps: 30, qscale: 3 },
-    { size: 192, fps: 24, qscale: 8 },
-    { size: 160, fps: 20, qscale: 8 }
+    { size: 512, fps: 30, qscale: 40 },
+    { size: 384, fps: 30, qscale: 28 },
+    { size: 320, fps: 30, qscale: 24 },
+    { size: 256, fps: 30, qscale: 20 },
+    { size: 224, fps: 30, qscale: 16 },
+    { size: 192, fps: 30, qscale: 13 },
+    { size: 160, fps: 30, qscale: 10 },
+    { size: 160, fps: 30, qscale: 5 },
+    { size: 192, fps: 24, qscale: 12 }
   ];
 }
 
 /**
  * Converte vídeo para figurinha WebP animada (até `maxSeconds`),
- * com fundo desfocado e cantos arredondados, priorizando 30 fps
- * com compressão inter-quadros (`libwebp_anim`) e reduzindo resolução/qualidade
- * (e fps apenas em último caso) caso ultrapasse 490000 bytes.
+ * com fundo desfocado (otimizado a 1–2 fps para liberar bitrate ao vídeo principal)
+ * e cantos arredondados, priorizando 30 fps com máxima nitidez via `libwebp_anim`.
  * @param {string} inputPath
  * @param {number} [maxSeconds=15]
  * @returns {Promise<Buffer>}
@@ -228,12 +250,24 @@ export async function convertVideoToSoundStickerWebp(inputPath, maxSeconds = MAX
   } catch (_) {}
 
   const passes = selectAnimatedStickerPasses(effectiveSeconds);
+  const bgFps = effectiveSeconds <= 6.5 ? 2 : 1;
 
   const masksBySize = new Map();
   let lastBuffer = null;
+  let lastMeasured = null;
 
   try {
-    for (const pass of passes) {
+    for (let idx = 0; idx < passes.length; idx++) {
+      const pass = passes[idx];
+
+      // Pula passes intermediários que matematicamente ainda estourariam muito o teto de 490 KB
+      if (lastMeasured && idx < passes.length - 1) {
+        const estimatedBytes = estimateNextPassBytes(lastMeasured.bytes, lastMeasured.pass, pass);
+        if (estimatedBytes > MAX_ANIMATED_WEBP_BYTES * 1.25) {
+          continue;
+        }
+      }
+
       let maskPath = masksBySize.get(pass.size);
       if (!maskPath) {
         maskPath = await createRoundedMaskFile(pass.size);
@@ -241,7 +275,7 @@ export async function convertVideoToSoundStickerWebp(inputPath, maxSeconds = MAX
       }
 
       const blurRadius = Math.max(6, Math.round((pass.size * 18) / 512));
-      const vf = buildBlurStickerFilter({ size: pass.size, fps: pass.fps, blurRadius });
+      const vf = buildBlurStickerFilter({ size: pass.size, fps: pass.fps, blurRadius, bgFps });
       const encodeWithCodec = (codec) => runFfmpegToBuffer('stickersom-anim', 'webp', [
         '-y',
         '-ss', '00:00:00',
@@ -255,7 +289,7 @@ export async function convertVideoToSoundStickerWebp(inputPath, maxSeconds = MAX
         '-loop', '0',
         '-t', String(maxSeconds),
         '-qscale', String(pass.qscale),
-        '-preset', 'default',
+        '-preset', 'picture',
         '-an',
         '-vsync', '0'
       ]);
@@ -273,6 +307,7 @@ export async function convertVideoToSoundStickerWebp(inputPath, maxSeconds = MAX
       }
 
       lastBuffer = buffer;
+      lastMeasured = { bytes: buffer.length, pass };
       if (buffer.length <= MAX_ANIMATED_WEBP_BYTES) {
         return buffer;
       }

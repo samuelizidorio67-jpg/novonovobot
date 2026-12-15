@@ -2,7 +2,7 @@ import { Sticker, StickerTypes } from 'wa-sticker-formatter';
 import { getDatabase } from '../database.js';
 import { downloadWhatsAppMedia, downloadYoutubeAudio, downloadYoutubeVideo, downloadTiktokVideo, downloadTiktokAudio, downloadInstagramVideo, downloadInstagramAudio } from '../utils/helpers.js';
 import { checkIfOwner, isAuthorizedForVer, isPhoneJid, resolveSenderCandidates } from './admin.js';
-import { findViewOnce, downloadViewOnceFile, extractContextInfo, extractViewOnce, unwrapMessageContent, getMessageTrace } from '../utils/viewOnceManager.js';
+import { findViewOnce, downloadViewOnceFile, extractContextInfo, unwrapMessageContent, getMessageTrace, hasValidMediaKey } from '../utils/viewOnceManager.js';
 import { installAudioStickerProto, sendAudioSticker, unwrapAudioStickerMessage } from '../utils/audioStickerProto.js';
 import {
   probeMediaInfo,
@@ -158,47 +158,228 @@ async function convertWebpToMp4(inputPath) {
   }
 }
 
-// Detecta se a mensagem citada é de visualização única (qualquer wrapper)
-function isViewOnceQuoted(quoted) {
-  return Boolean(extractViewOnce(quoted));
+function getMediaDurationSeconds(mediaObj) {
+  return Number(mediaObj?.seconds || 0);
 }
 
-// Extrai imagem (direta ou citada) para figurinha.
-// Retorna { mediaMessage } ou { error: 'VIEWONCE' | 'VIDEO' | 'NONE' }.
-// Mídia de visualização única é SEMPRE recusada aqui: só o /ver
-// (restrito a autorizados) pode revelá-la.
-export function extractStickerImage(msg) {
-  const from = msg.key.remoteJid;
+function getUnwrappedMediaEntry(content, mediaType) {
+  if (!content || typeof content !== 'object') return null;
+  if (mediaType === 'image') return content.imageMessage || null;
+  if (mediaType === 'video') return content.videoMessage || content.ptvMessage || null;
+  if (mediaType === 'audio') return content.audioMessage || null;
+  return null;
+}
 
-  if (msg.message?.imageMessage) {
-    return { mediaMessage: msg };
+function formatViewOnceStickerError(error) {
+  const code = error?.code || error?.message || '';
+  if (code === 'VIEWONCE_UNAVAILABLE') {
+    return aviso('O WhatsApp não entregou essa mídia de visualização única para o dispositivo conectado do bot (unavailable). Por bloqueio do próprio WhatsApp em dispositivos Web/conectados, ela só abre no celular principal.');
   }
-  if (msg.message?.videoMessage) {
-    return { error: 'VIDEO' };
+  if (code === 'VIEWONCE_MISSING_KEY' || String(error?.message || '').includes('Cannot derive from empty media key')) {
+    return aviso('O WhatsApp não forneceu a chave de descriptografia dessa mídia de visualização única (bloqueio em dispositivos conectados, mídia enviada antes do bot ligar ou já expirada).');
   }
-
-  const quoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
-  if (!quoted) return { error: 'NONE' };
-
-  if (isViewOnceQuoted(quoted)) {
-    return { error: 'VIEWONCE' };
+  if (code === 'MISSING_MEDIA_URL' || code === 'EMPTY_MEDIA_STREAM') {
+    return aviso('A mídia de visualização única veio sem endereço válido ou já expirou. Peça para reenviarem.');
   }
+  const status = error?.response?.status;
+  if (status === 404 || status === 410 || status === 403) {
+    return aviso(`Essa mídia de visualização única já expirou nos servidores do WhatsApp (HTTP ${status}).`);
+  }
+  return null;
+}
 
-  if (quoted.imageMessage) {
-    return {
-      mediaMessage: {
-        key: {
-          remoteJid: from,
-          id: msg.message.extendedTextMessage.contextInfo.stanzaId,
-          participant: msg.message.extendedTextMessage.contextInfo.participant
-        },
-        message: quoted
+/**
+ * Baixa mídia para figurinha (normal ou visualização única), recuperando
+ * do cache do viewOnceManager quando o WhatsApp omite a mediaKey na citação.
+ */
+async function downloadMediaForSticker(
+  sock,
+  mediaMessage,
+  mediaType,
+  { msg = null, from = null, contextInfo = null, isViewOnce = false, sourceKind = 'direct' } = {}
+) {
+  const { content: unwrapped } = unwrapMessageContent(mediaMessage?.message);
+  const rawMedia = getUnwrappedMediaEntry(unwrapped, mediaType);
+  const missingKeyOnRaw = Boolean(rawMedia && !hasValidMediaKey(rawMedia.mediaKey));
+
+  if (isViewOnce || missingKeyOnRaw) {
+    if (sourceKind === 'quoted' && contextInfo?.stanzaId) {
+      const voData = findViewOnce(
+        msg || mediaMessage,
+        [from, msg?.key?.remoteJid].filter(Boolean),
+        contextInfo
+      );
+      if (voData?.missingKey) {
+        const err = new Error(voData.unavailable ? 'VIEWONCE_UNAVAILABLE' : 'VIEWONCE_MISSING_KEY');
+        err.code = voData.unavailable ? 'VIEWONCE_UNAVAILABLE' : 'VIEWONCE_MISSING_KEY';
+        throw err;
       }
+      if (voData?.content && (!mediaType || voData.mediaType === mediaType)) {
+        return await downloadViewOnceFile(voData.mediaType || mediaType, voData.content, { sock, voData });
+      }
+    }
+
+    if (rawMedia) {
+      if (!hasValidMediaKey(rawMedia.mediaKey)) {
+        const err = new Error('VIEWONCE_MISSING_KEY');
+        err.code = 'VIEWONCE_MISSING_KEY';
+        throw err;
+      }
+      const hkdfType = mediaType === 'video' && unwrapped?.ptvMessage ? 'ptv' : mediaType;
+      return await downloadViewOnceFile(mediaType, rawMedia, {
+        sock,
+        voData: { hkdfType, key: mediaMessage?.key, rawMessage: mediaMessage?.message }
+      });
+    }
+  }
+
+  return await downloadWhatsAppMedia(mediaMessage, mediaType);
+}
+
+// Extrai mídia (imagem ou vídeo curto, normal ou visualização única, direta ou citada) para /sticker.
+export function extractStickerMedia(msg, resolvedFrom = null) {
+  if (!msg?.message || typeof msg.message !== 'object') {
+    return { error: 'NONE' };
+  }
+
+  const from = resolvedFrom || msg.key?.remoteJid;
+  const { content: directContent, isViewOnce: directIsVO } = unwrapMessageContent(msg.message);
+
+  if (directContent?.imageMessage) {
+    const mediaMessage = directContent === msg.message ? msg : { ...msg, message: directContent };
+    return {
+      mediaMessage,
+      mediaType: 'image',
+      isViewOnce: directIsVO || Boolean(directContent.imageMessage.viewOnce),
+      sourceKind: 'direct'
     };
   }
-  if (quoted.videoMessage) {
+
+  const directVideo = directContent?.videoMessage || directContent?.ptvMessage;
+  if (directVideo) {
+    if (getMediaDurationSeconds(directVideo) > 15) {
+      return { error: 'VIDEO_TOO_LONG' };
+    }
+    const mediaMessage = directContent === msg.message ? msg : { ...msg, message: directContent };
+    return {
+      mediaMessage,
+      mediaType: 'video',
+      isViewOnce: directIsVO || Boolean(directVideo.viewOnce),
+      sourceKind: 'direct'
+    };
+  }
+
+  const contextInfo = extractContextInfo(msg);
+  const quotedRaw = contextInfo?.quotedMessage;
+  if (!quotedRaw && !contextInfo?.stanzaId) return { error: 'NONE' };
+
+  const { content: quotedContent, isViewOnce: quotedIsVO } = unwrapMessageContent(quotedRaw);
+
+  if (quotedContent?.imageMessage) {
+    return {
+      mediaMessage: buildQuotedMessage(from, contextInfo, quotedContent),
+      mediaType: 'image',
+      isViewOnce: quotedIsVO || Boolean(quotedContent.imageMessage.viewOnce),
+      sourceKind: 'quoted',
+      contextInfo
+    };
+  }
+
+  const quotedVideo = quotedContent?.videoMessage || quotedContent?.ptvMessage;
+  if (quotedVideo) {
+    if (getMediaDurationSeconds(quotedVideo) > 15) {
+      return { error: 'VIDEO_TOO_LONG' };
+    }
+    return {
+      mediaMessage: buildQuotedMessage(from, contextInfo, quotedContent),
+      mediaType: 'video',
+      isViewOnce: quotedIsVO || Boolean(quotedVideo.viewOnce),
+      sourceKind: 'quoted',
+      contextInfo
+    };
+  }
+
+  if (contextInfo?.stanzaId) {
+    const voData = findViewOnce(msg, [from, msg.key?.remoteJid].filter(Boolean), contextInfo);
+    if (voData?.missingKey) {
+      return { error: voData.unavailable ? 'VIEWONCE_UNAVAILABLE' : 'VIEWONCE_MISSING_KEY' };
+    }
+    if (voData?.content && (voData.mediaType === 'image' || voData.mediaType === 'video')) {
+      if (voData.mediaType === 'video' && getMediaDurationSeconds(voData.content) > 15) {
+        return { error: 'VIDEO_TOO_LONG' };
+      }
+      const prop = voData.hkdfType === 'ptv' ? 'ptvMessage' : `${voData.mediaType}Message`;
+      return {
+        mediaMessage: buildQuotedMessage(from, contextInfo, { [prop]: voData.content }),
+        mediaType: voData.mediaType,
+        isViewOnce: true,
+        sourceKind: 'quoted',
+        contextInfo
+      };
+    }
+  }
+
+  return { error: 'NONE' };
+}
+
+// Extrai imagem (direta ou citada, incluindo visualização única) para /sticker2 e /sticker3.
+// Retorna { mediaMessage, isViewOnce, sourceKind, contextInfo } ou { error: 'VIDEO' | 'VIEWONCE_UNAVAILABLE' | 'VIEWONCE_MISSING_KEY' | 'NONE' }.
+export function extractStickerImage(msg, resolvedFrom = null) {
+  if (!msg?.message || typeof msg.message !== 'object') {
+    return { error: 'NONE' };
+  }
+
+  const from = resolvedFrom || msg.key?.remoteJid;
+  const { content: directContent, isViewOnce: directIsVO } = unwrapMessageContent(msg.message);
+
+  if (directContent?.imageMessage) {
+    const mediaMessage = directContent === msg.message ? msg : { ...msg, message: directContent };
+    return {
+      mediaMessage,
+      isViewOnce: directIsVO || Boolean(directContent.imageMessage.viewOnce),
+      sourceKind: 'direct'
+    };
+  }
+  if (directContent?.videoMessage || directContent?.ptvMessage) {
     return { error: 'VIDEO' };
   }
+
+  const contextInfo = extractContextInfo(msg);
+  const quotedRaw = contextInfo?.quotedMessage;
+  if (!quotedRaw && !contextInfo?.stanzaId) return { error: 'NONE' };
+
+  const { content: quotedContent, isViewOnce: quotedIsVO } = unwrapMessageContent(quotedRaw);
+
+  if (quotedContent?.imageMessage) {
+    return {
+      mediaMessage: buildQuotedMessage(from, contextInfo, quotedContent),
+      isViewOnce: quotedIsVO || Boolean(quotedContent.imageMessage.viewOnce),
+      sourceKind: 'quoted',
+      contextInfo
+    };
+  }
+  if (quotedContent?.videoMessage || quotedContent?.ptvMessage) {
+    return { error: 'VIDEO' };
+  }
+
+  if (contextInfo?.stanzaId) {
+    const voData = findViewOnce(msg, [from, msg.key?.remoteJid].filter(Boolean), contextInfo);
+    if (voData?.missingKey) {
+      return { error: voData.unavailable ? 'VIEWONCE_UNAVAILABLE' : 'VIEWONCE_MISSING_KEY' };
+    }
+    if (voData?.content) {
+      if (voData.mediaType === 'video') return { error: 'VIDEO' };
+      if (voData.mediaType === 'image') {
+        return {
+          mediaMessage: buildQuotedMessage(from, contextInfo, { imageMessage: voData.content }),
+          isViewOnce: true,
+          sourceKind: 'quoted',
+          contextInfo
+        };
+      }
+    }
+  }
+
   return { error: 'NONE' };
 }
 
@@ -308,55 +489,103 @@ function buildQuotedMessage(from, contextInfo, message) {
 }
 
 /**
- * Extrai as fontes de mídia compatíveis para /stickersom:
- * 1. Bloqueia qualquer mídia de visualização única (direta ou citada)
- * 2. Vídeo direto ou citado (<= 15 s) -> { mode: 'video', videoMsg }
- * 3. Imagem direta citando áudio -> { mode: 'image_audio', imageMsg, audioMsg }
+ * Extrai as fontes de mídia compatíveis para /stickersom (incluindo visualização única):
+ * 1. Vídeo direto ou citado (<= 15 s) -> { mode: 'video', videoMsg, isViewOnce, sourceKind, contextInfo }
+ * 2. Imagem direta citando áudio -> { mode: 'image_audio', imageMsg, audioMsg, imageIsViewOnce, audioIsViewOnce, contextInfo }
  */
-export function extractSoundStickerSources(msg) {
+export function extractSoundStickerSources(msg, resolvedFrom = null) {
   if (!msg?.message || typeof msg.message !== 'object') {
     return { error: 'NONE' };
   }
 
-  const from = msg.key?.remoteJid;
+  const from = resolvedFrom || msg.key?.remoteJid;
   const contextInfo = extractContextInfo(msg);
   const quotedRaw = contextInfo?.quotedMessage;
 
-  if (extractViewOnce(msg.message) || (quotedRaw && extractViewOnce(quotedRaw))) {
-    return { error: 'VIEWONCE' };
-  }
+  const { content: directContent, isViewOnce: directIsVO } = unwrapMessageContent(msg.message);
+  const { content: quotedContent, isViewOnce: quotedIsVO } = unwrapMessageContent(quotedRaw);
 
-  const { content: directContent } = unwrapMessageContent(msg.message);
-  const { content: quotedContent } = unwrapMessageContent(quotedRaw);
-
-  if (directContent?.videoMessage) {
-    if (Number(directContent.videoMessage.seconds || 0) > MAX_SOUND_STICKER_SECONDS) {
+  const directVideo = directContent?.videoMessage || directContent?.ptvMessage;
+  if (directVideo) {
+    if (getMediaDurationSeconds(directVideo) > MAX_SOUND_STICKER_SECONDS) {
       return { error: 'VIDEO_TOO_LONG' };
     }
     const videoMsg = directContent === msg.message ? msg : { ...msg, message: directContent };
-    return { mode: 'video', videoMsg };
+    return {
+      mode: 'video',
+      videoMsg,
+      isViewOnce: directIsVO || Boolean(directVideo.viewOnce),
+      sourceKind: 'direct'
+    };
   }
 
   if (directContent?.imageMessage) {
+    const imageMsg = directContent === msg.message ? msg : { ...msg, message: directContent };
+    const imageIsViewOnce = directIsVO || Boolean(directContent.imageMessage.viewOnce);
+
     if (quotedContent?.audioMessage) {
-      const imageMsg = directContent === msg.message ? msg : { ...msg, message: directContent };
       return {
         mode: 'image_audio',
         imageMsg,
-        audioMsg: buildQuotedMessage(from, contextInfo, quotedContent)
+        audioMsg: buildQuotedMessage(from, contextInfo, quotedContent),
+        imageIsViewOnce,
+        audioIsViewOnce: quotedIsVO || Boolean(quotedContent.audioMessage.viewOnce),
+        contextInfo
       };
     }
+
+    if (contextInfo?.stanzaId) {
+      const voData = findViewOnce(msg, [from, msg.key?.remoteJid].filter(Boolean), contextInfo);
+      if (voData?.missingKey) {
+        return { error: voData.unavailable ? 'VIEWONCE_UNAVAILABLE' : 'VIEWONCE_MISSING_KEY' };
+      }
+      if (voData?.content && voData.mediaType === 'audio') {
+        return {
+          mode: 'image_audio',
+          imageMsg,
+          audioMsg: buildQuotedMessage(from, contextInfo, { audioMessage: voData.content }),
+          imageIsViewOnce,
+          audioIsViewOnce: true,
+          contextInfo
+        };
+      }
+    }
+
     return { error: 'NEED_AUDIO' };
   }
 
-  if (quotedContent?.videoMessage) {
-    if (Number(quotedContent.videoMessage.seconds || 0) > MAX_SOUND_STICKER_SECONDS) {
+  const quotedVideo = quotedContent?.videoMessage || quotedContent?.ptvMessage;
+  if (quotedVideo) {
+    if (getMediaDurationSeconds(quotedVideo) > MAX_SOUND_STICKER_SECONDS) {
       return { error: 'VIDEO_TOO_LONG' };
     }
     return {
       mode: 'video',
-      videoMsg: buildQuotedMessage(from, contextInfo, quotedContent)
+      videoMsg: buildQuotedMessage(from, contextInfo, quotedContent),
+      isViewOnce: quotedIsVO || Boolean(quotedVideo.viewOnce),
+      sourceKind: 'quoted',
+      contextInfo
     };
+  }
+
+  if (contextInfo?.stanzaId) {
+    const voData = findViewOnce(msg, [from, msg.key?.remoteJid].filter(Boolean), contextInfo);
+    if (voData?.missingKey) {
+      return { error: voData.unavailable ? 'VIEWONCE_UNAVAILABLE' : 'VIEWONCE_MISSING_KEY' };
+    }
+    if (voData?.content && voData.mediaType === 'video') {
+      if (getMediaDurationSeconds(voData.content) > MAX_SOUND_STICKER_SECONDS) {
+        return { error: 'VIDEO_TOO_LONG' };
+      }
+      const prop = voData.hkdfType === 'ptv' ? 'ptvMessage' : 'videoMessage';
+      return {
+        mode: 'video',
+        videoMsg: buildQuotedMessage(from, contextInfo, { [prop]: voData.content }),
+        isViewOnce: true,
+        sourceKind: 'quoted',
+        contextInfo
+      };
+    }
   }
 
   return { error: 'NONE' };
@@ -377,11 +606,14 @@ export async function processSoundStickerSources(
     await sock.sendMessage(from, { text }, { quoted: msg });
   };
 
-  if (!sources || sources.error === 'VIEWONCE') {
-    return reply(aviso('Mídia de visualização única não pode virar figurinha. Ela só pode ser revelada com o comando */ver*, que é restrito.'));
+  if (sources?.error === 'VIEWONCE_UNAVAILABLE' || sources?.error === 'VIEWONCE_MISSING_KEY') {
+    return reply(formatViewOnceStickerError({ code: sources.error }));
   }
-  if (sources.error === 'VIDEO_TOO_LONG') {
-    return reply(aviso('O vídeo deve ter no máximo *15 segundos* para virar figurinha com som.'));
+  if (!sources || sources.error === 'VIDEO_TOO_LONG') {
+    if (sources?.error === 'VIDEO_TOO_LONG') {
+      return reply(aviso(`O vídeo deve ter no máximo *${MAX_SOUND_STICKER_SECONDS} segundos* para virar figurinha com som.`));
+    }
+    return reply(aviso('Envie ou responda a um vídeo curto com */stickersom*, ou responda a um áudio enviando uma imagem com */stickersom* na legenda.'));
   }
   if (sources.error === 'NEED_AUDIO') {
     return reply(aviso('Para criar figurinha com som usando uma imagem, responda a um áudio enviando a imagem com */stickersom* na legenda.'));
@@ -392,11 +624,26 @@ export async function processSoundStickerSources(
 
   await reply('⏳ Criando sua figurinha com som, aguarde...');
 
+  const downloadPart = async (mediaMsg, mediaType, opts = {}) => {
+    if (downloadFn !== downloadWhatsAppMedia) {
+      return await downloadFn(mediaMsg, mediaType);
+    }
+    return await downloadMediaForSticker(sock, mediaMsg, mediaType, {
+      msg,
+      from,
+      contextInfo: sources.contextInfo || null,
+      ...opts
+    });
+  };
+
   const ephemeralExpiration = Number(extractContextInfo(msg)?.expiration) || undefined;
   const tempFiles = [];
   try {
     if (sources.mode === 'video') {
-      const videoPath = await downloadFn(sources.videoMsg, 'video');
+      const videoPath = await downloadPart(sources.videoMsg, 'video', {
+        isViewOnce: Boolean(sources.isViewOnce),
+        sourceKind: sources.sourceKind || 'direct'
+      });
       tempFiles.push(videoPath);
 
       const mediaInfo = await probeMediaInfo(videoPath);
@@ -425,10 +672,16 @@ export async function processSoundStickerSources(
     }
 
     if (sources.mode === 'image_audio') {
-      const imagePath = await downloadFn(sources.imageMsg, 'image');
+      const imagePath = await downloadPart(sources.imageMsg, 'image', {
+        isViewOnce: Boolean(sources.imageIsViewOnce),
+        sourceKind: 'direct'
+      });
       tempFiles.push(imagePath);
 
-      const audioPath = await downloadFn(sources.audioMsg, 'audio');
+      const audioPath = await downloadPart(sources.audioMsg, 'audio', {
+        isViewOnce: Boolean(sources.audioIsViewOnce),
+        sourceKind: 'quoted'
+      });
       tempFiles.push(audioPath);
 
       const audioInfo = await probeMediaInfo(audioPath);
@@ -452,6 +705,10 @@ export async function processSoundStickerSources(
       });
     }
   } catch (error) {
+    const voMsg = formatViewOnceStickerError(error);
+    if (voMsg) {
+      return reply(voMsg);
+    }
     if (error?.message === 'NO_AUDIO_STREAM' || error?.message?.includes('NO_AUDIO_STREAM')) {
       if (sources.mode === 'video') {
         return reply(aviso('Esse vídeo não possui faixa de áudio. Use */sticker* para criar uma figurinha animada sem som.'));
@@ -569,67 +826,32 @@ export async function handleMediaCommands(sock, msg, command, args, sender, reso
 
   switch (command) {
     case 'sticker': {
-      let mediaMessage = null;
-      let mediaType = null;
+      const res = extractStickerMedia(msg, from);
 
-      // Verifica se a mensagem original é imagem ou vídeo curto
-      if (msg.message?.imageMessage) {
-        mediaMessage = msg;
-        mediaType = 'image';
-      } else if (msg.message?.videoMessage) {
-        const duration = msg.message.videoMessage.seconds;
-        if (duration > 15) {
-          return reply(aviso('O vídeo deve ter no máximo 15 segundos para virar figurinha animada.'));
-        }
-        mediaMessage = msg;
-        mediaType = 'video';
-      } else {
-        // Verifica a mensagem citada
-        const quoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
-        if (quoted) {
-          // 🔒 Visualização única não vira figurinha (só o /ver restrito revela)
-          if (isViewOnceQuoted(quoted)) {
-            return reply(aviso('Mídia de visualização única não pode virar figurinha. Ela só pode ser revelada com o comando /ver, que é restrito.'));
-          }
-          if (quoted.imageMessage) {
-            mediaMessage = {
-              key: {
-                remoteJid: from,
-                id: msg.message.extendedTextMessage.contextInfo.stanzaId,
-                participant: msg.message.extendedTextMessage.contextInfo.participant
-              },
-              message: quoted
-            };
-            mediaType = 'image';
-          } else if (quoted.videoMessage) {
-            const duration = quoted.videoMessage.seconds;
-            if (duration > 15) {
-              return reply(aviso('O vídeo deve ter no máximo 15 segundos para virar figurinha animada.'));
-            }
-            mediaMessage = {
-              key: {
-                remoteJid: from,
-                id: msg.message.extendedTextMessage.contextInfo.stanzaId,
-                participant: msg.message.extendedTextMessage.contextInfo.participant
-              },
-              message: quoted
-            };
-            mediaType = 'video';
-          }
-        }
+      if (res.error === 'VIEWONCE_UNAVAILABLE' || res.error === 'VIEWONCE_MISSING_KEY') {
+        return reply(formatViewOnceStickerError({ code: res.error }));
       }
-
-      if (!mediaMessage) {
+      if (res.error === 'VIDEO_TOO_LONG') {
+        return reply(aviso('O vídeo deve ter no máximo 15 segundos para virar figurinha animada.'));
+      }
+      if (res.error || !res.mediaMessage || !res.mediaType) {
         return reply(aviso('Envie uma imagem ou um vídeo com o comando /sticker na legenda, ou responda a uma mídia com o comando.'));
       }
 
       await reply('⏳ Criando sua figurinha, aguarde...');
 
+      let filePath = null;
       try {
-        const filePath = await downloadWhatsAppMedia(mediaMessage, mediaType);
+        filePath = await downloadMediaForSticker(sock, res.mediaMessage, res.mediaType, {
+          msg,
+          from,
+          contextInfo: res.contextInfo || null,
+          isViewOnce: Boolean(res.isViewOnce),
+          sourceKind: res.sourceKind || 'direct'
+        });
         let buffer;
 
-        if (mediaType === 'video') {
+        if (res.mediaType === 'video') {
           // Converte o vídeo em WebP animado com FFMPEG
           buffer = await convertVideoToAnimatedSticker(filePath);
         } else {
@@ -642,14 +864,19 @@ export async function handleMediaCommands(sock, msg, command, args, sender, reso
           });
           buffer = await sticker.toBuffer();
         }
-        
-        // Apaga arquivo temporário
-        try { fs.unlinkSync(filePath); } catch (_) {}
 
         await sock.sendMessage(from, { sticker: buffer }, { quoted: msg });
       } catch (error) {
+        const voMsg = formatViewOnceStickerError(error);
+        if (voMsg) {
+          return reply(voMsg);
+        }
         console.error('Erro ao criar sticker:', error);
         return reply(erro('Não consegui criar a figurinha. Verifique se a imagem ou o vídeo é válido.'));
+      } finally {
+        if (filePath && fs.existsSync(filePath)) {
+          try { fs.unlinkSync(filePath); } catch (_) {}
+        }
       }
       break;
     }
@@ -659,10 +886,10 @@ export async function handleMediaCommands(sock, msg, command, args, sender, reso
       // sticker2 = imagem inteira com proporção original (fundo transparente)
       // sticker3 = preenche tudo com corte central (maior, sem bordas)
       const mode = command === 'sticker2' ? 'fit' : 'fill';
-      const res = extractStickerImage(msg);
+      const res = extractStickerImage(msg, from);
 
-      if (res.error === 'VIEWONCE') {
-        return reply(aviso('Mídia de visualização única não pode virar figurinha. Ela só pode ser revelada com o comando /ver, que é restrito.'));
+      if (res.error === 'VIEWONCE_UNAVAILABLE' || res.error === 'VIEWONCE_MISSING_KEY') {
+        return reply(formatViewOnceStickerError({ code: res.error }));
       }
       if (res.error === 'VIDEO') {
         return reply(aviso(`O comando /${command} funciona apenas com imagens. Para vídeos curtos, use /sticker.`));
@@ -673,22 +900,35 @@ export async function handleMediaCommands(sock, msg, command, args, sender, reso
 
       await reply('⏳ Criando sua figurinha, aguarde...');
 
+      let filePath = null;
       try {
-        const filePath = await downloadWhatsAppMedia(res.mediaMessage, 'image');
+        filePath = await downloadMediaForSticker(sock, res.mediaMessage, 'image', {
+          msg,
+          from,
+          contextInfo: res.contextInfo || null,
+          isViewOnce: Boolean(res.isViewOnce),
+          sourceKind: res.sourceKind || 'direct'
+        });
         const buffer = await convertImageToStickerSized(filePath, mode);
-
-        try { fs.unlinkSync(filePath); } catch (_) {}
 
         await sock.sendMessage(from, { sticker: buffer }, { quoted: msg });
       } catch (error) {
+        const voMsg = formatViewOnceStickerError(error);
+        if (voMsg) {
+          return reply(voMsg);
+        }
         console.error(`Erro ao criar ${command}:`, error);
         return reply(erro('Não consegui criar a figurinha. Verifique se a imagem é válida.'));
+      } finally {
+        if (filePath && fs.existsSync(filePath)) {
+          try { fs.unlinkSync(filePath); } catch (_) {}
+        }
       }
       break;
     }
 
     case 'stickersom': {
-      const sources = extractSoundStickerSources(msg);
+      const sources = extractSoundStickerSources(msg, from);
       await processSoundStickerSources(sock, from, msg, sources);
       break;
     }

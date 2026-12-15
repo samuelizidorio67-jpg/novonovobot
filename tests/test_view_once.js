@@ -16,7 +16,7 @@ import {
   unwrapMessageContent
 } from '../src/utils/viewOnceManager.js';
 import { checkIfOwner, isAuthorizedForVer, resolveSenderCandidates } from '../src/commands/admin.js';
-import { handleMediaCommands } from '../src/commands/media.js';
+import { handleMediaCommands, extractStickerMedia, extractStickerImage, extractSoundStickerSources } from '../src/commands/media.js';
 import { getDatabase } from '../src/database.js';
 
 console.log('🧪 Iniciando testes de Visualização Única e Autorização...');
@@ -471,6 +471,151 @@ const recoveredFromStore = findViewOnce(
 );
 assert(recoveredFromStore && !recoveredFromStore.missingKey, 'Deve recuperar mídia com mediaKey válida do rawMessageStore');
 assert.strictEqual(recoveredFromStore.content.url, 'https://mmg.whatsapp.net/recovered');
+
+// 17. Suporte a visualização única em /sticker, /sticker2, /sticker3 e /stickersom
+const voStickerDirect = extractStickerMedia({
+  key: { remoteJid: '120363040000000000@g.us', id: 'STK_VO_DIRECT' },
+  message: {
+    viewOnceMessageV2: {
+      message: {
+        imageMessage: {
+          caption: '/sticker',
+          url: 'https://mmg.whatsapp.net/vo-stk-direct',
+          mediaKey: Buffer.alloc(32, 6),
+          directPath: '/v/vo-stk-direct'
+        }
+      }
+    }
+  }
+});
+assert.strictEqual(voStickerDirect.mediaType, 'image', '/sticker deve aceitar imagem view-once direta');
+assert.strictEqual(voStickerDirect.isViewOnce, true);
+assert.strictEqual(voStickerDirect.sourceKind, 'direct');
+
+const voStickerQuoted = extractStickerMedia({
+  key: { remoteJid: '120363040000000000@g.us', id: 'STK_VO_QUOTED' },
+  message: {
+    extendedTextMessage: {
+      text: '/sticker',
+      contextInfo: {
+        stanzaId: 'MSG_TEST_123',
+        quotedMessage: {
+          viewOnceMessageV2: {
+            message: {
+              imageMessage: { mimetype: 'image/jpeg' }
+            }
+          }
+        }
+      }
+    }
+  }
+});
+assert.strictEqual(voStickerQuoted.mediaType, 'image', '/sticker deve aceitar imagem view-once citada');
+assert.strictEqual(voStickerQuoted.isViewOnce, true);
+assert.strictEqual(voStickerQuoted.sourceKind, 'quoted');
+
+// Recuperação pelo cache do viewOnceManager quando o WhatsApp omitiu quotedMessage
+const voStickerFromCache = extractStickerMedia({
+  key: { remoteJid: '120363040000000000@g.us', id: 'STK_VO_CACHE_ONLY' },
+  message: {
+    extendedTextMessage: {
+      text: '/sticker',
+      contextInfo: {
+        stanzaId: 'MSG_TEST_123'
+      }
+    }
+  }
+});
+assert.strictEqual(voStickerFromCache.mediaType, 'image', '/sticker deve recuperar imagem view-once do cache por stanzaId');
+assert.strictEqual(voStickerFromCache.isViewOnce, true);
+assert.strictEqual(voStickerFromCache.mediaMessage.message.imageMessage.url, 'https://mmg.whatsapp.net/test');
+
+const voSticker2Quoted = extractStickerImage({
+  key: { remoteJid: '120363040000000000@g.us', id: 'STK2_VO_QUOTED' },
+  message: {
+    extendedTextMessage: {
+      text: '/sticker2',
+      contextInfo: {
+        stanzaId: 'MSG_TEST_123',
+        quotedMessage: {
+          viewOnceMessageV2: {
+            message: { imageMessage: { mimetype: 'image/jpeg' } }
+          }
+        }
+      }
+    }
+  }
+});
+assert.strictEqual(voSticker2Quoted.isViewOnce, true, '/sticker2 e /sticker3 devem aceitar imagem view-once citada');
+assert(voSticker2Quoted.mediaMessage, 'extractStickerImage deve retornar mediaMessage para view-once');
+
+const voStickerSomQuoted = extractSoundStickerSources({
+  key: { remoteJid: '120363040000000000@g.us', id: 'STKSOM_VO_QUOTED' },
+  message: {
+    extendedTextMessage: {
+      text: '/stickersom',
+      contextInfo: {
+        stanzaId: 'VO_VID_QUOTED_1',
+        quotedMessage: {
+          viewOnceMessageV2: {
+            message: {
+              videoMessage: {
+                seconds: 8,
+                url: 'https://mmg.whatsapp.net/vo-vid-q',
+                mediaKey: Buffer.alloc(32, 2)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+});
+assert.strictEqual(voStickerSomQuoted.mode, 'video', '/stickersom deve aceitar vídeo view-once citado');
+assert.strictEqual(voStickerSomQuoted.isViewOnce, true);
+
+// Em view-once unavailable, /sticker e /sticker2 devem avisar claramente sem bloquear por /ver
+mockSent.length = 0;
+await handleMediaCommands(
+  mockGroupSock,
+  {
+    key: { remoteJid: '120363040000000002@g.us', participant: '777000111222333@lid', id: 'STK_UNAVAIL' },
+    message: {
+      extendedTextMessage: {
+        text: '/sticker',
+        contextInfo: { stanzaId: 'UNAVAIL_FLOW_1' }
+      }
+    }
+  },
+  'sticker',
+  [],
+  '777000111222333@lid'
+);
+assert(
+  mockSent.some((m) => m.content.text.includes('unavailable') && !m.content.text.includes('/ver')),
+  `/sticker em view-once unavailable deve diagnosticar unavailable (e não bloquear por /ver), obtido: ${JSON.stringify(mockSent)}`
+);
+
+mockSent.length = 0;
+await handleMediaCommands(
+  mockGroupSock,
+  {
+    key: { remoteJid: '120363040000000002@g.us', participant: '777000111222333@lid', id: 'STK2_UNAVAIL' },
+    message: {
+      extendedTextMessage: {
+        text: '/sticker2',
+        contextInfo: { stanzaId: 'UNAVAIL_FLOW_1' }
+      }
+    }
+  },
+  'sticker2',
+  [],
+  '777000111222333@lid'
+);
+assert(
+  mockSent.some((m) => m.content.text.includes('unavailable') && !m.content.text.includes('/ver')),
+  `/sticker2 em view-once unavailable deve diagnosticar unavailable (e não bloquear por /ver), obtido: ${JSON.stringify(mockSent)}`
+);
 
 // Garante limpeza de arquivo inexistente se fs falhar e verifica se temp anterior não vazou
 assert.strictEqual(typeof fs.existsSync, 'function');

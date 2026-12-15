@@ -564,36 +564,42 @@ try {
   const testChatJid = '120363040000000777@g.us';
   const testSenderJid = '5571999999888@s.whatsapp.net';
 
-  // 2. extractSoundStickerSources: todas as validações e modos
+  // 2. extractSoundStickerSources: todas as validações e modos (incluindo visualização única)
   const voDirectRes = extractSoundStickerSources({
     key: { remoteJid: testChatJid, id: 'VO_DIRECT' },
     message: {
       viewOnceMessageV2: {
         message: {
-          videoMessage: { caption: '/stickersom', seconds: 4 }
+          videoMessage: { caption: '/stickersom', seconds: 4, url: 'https://mmg.whatsapp.net/vo-vid' }
         }
       }
     }
   });
-  assert.deepStrictEqual(voDirectRes, { error: 'VIEWONCE' });
+  assert.strictEqual(voDirectRes.mode, 'video', 'Vídeo de visualização única deve ser aceito em /stickersom');
+  assert.strictEqual(voDirectRes.isViewOnce, true);
+  assert.strictEqual(voDirectRes.sourceKind, 'direct');
+  assert.strictEqual(voDirectRes.videoMsg.message.videoMessage.url, 'https://mmg.whatsapp.net/vo-vid');
 
   const voQuotedRes = extractSoundStickerSources({
     key: { remoteJid: testChatJid, id: 'VO_QUOTED' },
     message: {
       imageMessage: {
         caption: '/stickersom',
+        url: 'https://mmg.whatsapp.net/img-vo',
         contextInfo: {
           stanzaId: 'VO_AUDIO_1',
           quotedMessage: {
             viewOnceMessageV2: {
-              message: { audioMessage: { seconds: 3 } }
+              message: { audioMessage: { seconds: 3, url: 'https://mmg.whatsapp.net/vo-aud' } }
             }
           }
         }
       }
     }
   });
-  assert.deepStrictEqual(voQuotedRes, { error: 'VIEWONCE' });
+  assert.strictEqual(voQuotedRes.mode, 'image_audio', 'Imagem + áudio de visualização única deve ser aceito em /stickersom');
+  assert.strictEqual(voQuotedRes.audioIsViewOnce, true);
+  assert.strictEqual(voQuotedRes.audioMsg.message.audioMessage.url, 'https://mmg.whatsapp.net/vo-aud');
 
   const noneRes = extractSoundStickerSources({
     key: { remoteJid: testChatJid, id: 'NO_MEDIA' },
@@ -730,10 +736,6 @@ try {
 
   for (const [label, msgCase, expectedPattern] of [
     ['sem mídia', { key: { remoteJid: testChatJid, id: 'C_NONE' }, message: { conversation: '/stickersom' } }, /^⚠️/],
-    ['viewOnce', {
-      key: { remoteJid: testChatJid, id: 'C_VO' },
-      message: { viewOnceMessageV2: { message: { videoMessage: { caption: '/stickersom', seconds: 4 } } } }
-    }, /\/ver/],
     ['vídeo > 15s', {
       key: { remoteJid: testChatJid, id: 'C_LONG' },
       message: { videoMessage: { caption: '/stickersom', seconds: 20 } }
@@ -754,6 +756,23 @@ try {
     assert(cmdSent[0].content.text.startsWith('⚠️'), `${label}: resposta deve ser aviso (⚠️), recebido: ${cmdSent[0].content.text}`);
     assert(expectedPattern.test(cmdSent[0].content.text), `${label}: texto inesperado: ${cmdSent[0].content.text}`);
   }
+
+  // View-once sem mediaKey em /stickersom deve avisar claramente que o WhatsApp não entregou a chave
+  cmdSent.length = 0;
+  await handleMediaCommands(
+    cmdSock,
+    {
+      key: { remoteJid: testChatJid, id: 'C_VO_NO_KEY' },
+      message: { viewOnceMessageV2: { message: { videoMessage: { caption: '/stickersom', seconds: 4 } } } }
+    },
+    'stickersom',
+    [],
+    testSenderJid
+  );
+  assert(
+    cmdSent.some((m) => m.content.text.startsWith('⚠️') && /chave de descriptografia|unavailable/i.test(m.content.text)),
+    `View-once sem chave deve retornar aviso claro, obtido: ${JSON.stringify(cmdSent)}`
+  );
 
   // 4. Fluxo completo processSoundStickerSources (vídeo c/ áudio, vídeo mudo NO_AUDIO_STREAM, imagem+áudio e limpeza em finally)
   const animWebpFixturePath = path.join(tmpDir, `test-stickersom-anim-fix-${testSuffix}.webp`);

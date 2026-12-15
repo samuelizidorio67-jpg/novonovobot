@@ -13,6 +13,7 @@ const FFMPEG_TIMEOUT_MS = 60000;
 const MAX_ANIMATED_WEBP_BYTES = 490000;
 const MAX_STATIC_WEBP_BYTES = 450 * 1024;
 const ROUNDED_CORNER_BASE_RADIUS = 34;
+export const MAX_SOUND_STICKER_SECONDS = 15;
 
 function createTempFilePath(prefix, extension) {
   const randomPart = Math.floor(Math.random() * 1e6);
@@ -92,10 +93,10 @@ export async function probeMediaInfo(inputPath) {
  * Extrai a faixa de áudio em formato OGG/Opus limitada a `maxSeconds`.
  * Rejeita com Error('NO_AUDIO_STREAM') caso o arquivo não possua áudio.
  * @param {string} inputPath
- * @param {number} [maxSeconds=10]
+ * @param {number} [maxSeconds=15]
  * @returns {Promise<Buffer>}
  */
-export async function extractOggOpusAudio(inputPath, maxSeconds = 10) {
+export async function extractOggOpusAudio(inputPath, maxSeconds = MAX_SOUND_STICKER_SECONDS) {
   const info = await probeMediaInfo(inputPath);
   if (!info.hasAudio) {
     throw new Error('NO_AUDIO_STREAM');
@@ -161,15 +162,17 @@ function buildBlurStickerFilter({ size, fps = null, blurRadius = 18 }) {
  * com fundo desfocado e cantos arredondados, reduzindo fps/qualidade
  * (e escala em último caso) caso ultrapasse 490000 bytes.
  * @param {string} inputPath
- * @param {number} [maxSeconds=5]
+ * @param {number} [maxSeconds=15]
  * @returns {Promise<Buffer>}
  */
-export async function convertVideoToSoundStickerWebp(inputPath, maxSeconds = 5) {
+export async function convertVideoToSoundStickerWebp(inputPath, maxSeconds = MAX_SOUND_STICKER_SECONDS) {
   const passes = [
     { size: 512, fps: 10, qscale: 45 },
     { size: 512, fps: 8, qscale: 30 },
     { size: 512, fps: 6, qscale: 20 },
-    { size: 384, fps: 6, qscale: 20 }
+    { size: 384, fps: 6, qscale: 20 },
+    { size: 320, fps: 5, qscale: 15 },
+    { size: 256, fps: 4, qscale: 12 }
   ];
 
   const masksBySize = new Map();

@@ -4,7 +4,13 @@ import { downloadWhatsAppMedia, downloadYoutubeAudio, downloadYoutubeVideo, down
 import { checkIfOwner, isAuthorizedForVer, isPhoneJid, resolveSenderCandidates } from './admin.js';
 import { findViewOnce, downloadViewOnceFile, extractContextInfo, extractViewOnce, unwrapMessageContent, getMessageTrace } from '../utils/viewOnceManager.js';
 import { installAudioStickerProto, sendAudioSticker, unwrapAudioStickerMessage } from '../utils/audioStickerProto.js';
-import { probeMediaInfo, extractOggOpusAudio, convertVideoToSoundStickerWebp, convertImageToSoundStickerWebp } from '../utils/audioStickerMedia.js';
+import {
+  probeMediaInfo,
+  extractOggOpusAudio,
+  convertVideoToSoundStickerWebp,
+  convertImageToSoundStickerWebp,
+  MAX_SOUND_STICKER_SECONDS
+} from '../utils/audioStickerMedia.js';
 import { aviso, erro, uso } from '../config/messages.js';
 import ffmpeg from 'fluent-ffmpeg';
 import ffmpegPath from 'ffmpeg-static';
@@ -322,7 +328,7 @@ export function extractSoundStickerSources(msg) {
   const { content: quotedContent } = unwrapMessageContent(quotedRaw);
 
   if (directContent?.videoMessage) {
-    if (Number(directContent.videoMessage.seconds || 0) > 15) {
+    if (Number(directContent.videoMessage.seconds || 0) > MAX_SOUND_STICKER_SECONDS) {
       return { error: 'VIDEO_TOO_LONG' };
     }
     const videoMsg = directContent === msg.message ? msg : { ...msg, message: directContent };
@@ -342,7 +348,7 @@ export function extractSoundStickerSources(msg) {
   }
 
   if (quotedContent?.videoMessage) {
-    if (Number(quotedContent.videoMessage.seconds || 0) > 15) {
+    if (Number(quotedContent.videoMessage.seconds || 0) > MAX_SOUND_STICKER_SECONDS) {
       return { error: 'VIDEO_TOO_LONG' };
     }
     return {
@@ -355,7 +361,7 @@ export function extractSoundStickerSources(msg) {
 }
 
 /**
- * Baixa mídias, converte áudio/WebP respeitando limites (5s vídeo, 10s imagem+áudio)
+ * Baixa mídias, converte áudio/WebP respeitando limite de até 15s (vídeo e imagem+áudio)
  * e envia figurinha sonora nativa garantindo remoção de temporários em finally.
  */
 export async function processSoundStickerSources(
@@ -392,18 +398,18 @@ export async function processSoundStickerSources(
       tempFiles.push(videoPath);
 
       const mediaInfo = await probeMediaInfo(videoPath);
-      if (mediaInfo.durationSeconds > 15) {
-        return reply(aviso('O vídeo deve ter no máximo *15 segundos* para virar figurinha com som.'));
+      if (mediaInfo.durationSeconds > MAX_SOUND_STICKER_SECONDS + 0.5) {
+        return reply(aviso(`O vídeo deve ter no máximo *${MAX_SOUND_STICKER_SECONDS} segundos* para virar figurinha com som.`));
       }
       if (!mediaInfo.hasAudio) {
         throw new Error('NO_AUDIO_STREAM');
       }
 
-      const audioBuffer = await extractOggOpusAudio(videoPath, 5);
-      const webpBuffer = await convertVideoToSoundStickerWebp(videoPath, 5);
+      const audioBuffer = await extractOggOpusAudio(videoPath, MAX_SOUND_STICKER_SECONDS);
+      const webpBuffer = await convertVideoToSoundStickerWebp(videoPath, MAX_SOUND_STICKER_SECONDS);
       const durationSeconds = mediaInfo.durationSeconds > 0
-        ? Math.min(mediaInfo.durationSeconds, 5)
-        : 5;
+        ? Math.min(mediaInfo.durationSeconds, MAX_SOUND_STICKER_SECONDS)
+        : MAX_SOUND_STICKER_SECONDS;
 
       await sendAudioSticker(sock, from, {
         webpBuffer,
@@ -428,11 +434,11 @@ export async function processSoundStickerSources(
         throw new Error('NO_AUDIO_STREAM');
       }
 
-      const audioBuffer = await extractOggOpusAudio(audioPath, 10);
+      const audioBuffer = await extractOggOpusAudio(audioPath, MAX_SOUND_STICKER_SECONDS);
       const webpBuffer = await convertImageToSoundStickerWebp(imagePath);
       const durationSeconds = audioInfo.durationSeconds > 0
-        ? Math.min(audioInfo.durationSeconds, 10)
-        : 10;
+        ? Math.min(audioInfo.durationSeconds, MAX_SOUND_STICKER_SECONDS)
+        : MAX_SOUND_STICKER_SECONDS;
 
       await sendAudioSticker(sock, from, {
         webpBuffer,

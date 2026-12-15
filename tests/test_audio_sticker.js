@@ -17,7 +17,8 @@ import {
   probeMediaInfo,
   extractOggOpusAudio,
   convertVideoToSoundStickerWebp,
-  convertImageToSoundStickerWebp
+  convertImageToSoundStickerWebp,
+  MAX_SOUND_STICKER_SECONDS
 } from '../src/utils/audioStickerMedia.js';
 import { unwrapMessageContent } from '../src/utils/viewOnceManager.js';
 import {
@@ -383,14 +384,17 @@ async function assertRoundedBlurFormat(buf, label, { animated = false } = {}) {
 const tmpDir = os.tmpdir();
 const testSuffix = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
 const videoWithAudioPath = path.join(tmpDir, `test-stickersom-av-${testSuffix}.mp4`);
+const video15sPath = path.join(tmpDir, `test-stickersom-av15s-${testSuffix}.mp4`);
 const verticalVideoPath = path.join(tmpDir, `test-stickersom-vert-${testSuffix}.mp4`);
 const silentVideoPath = path.join(tmpDir, `test-stickersom-silent-${testSuffix}.mp4`);
-const audio12sPath = path.join(tmpDir, `test-stickersom-audio12s-${testSuffix}.mp3`);
+const audio18sPath = path.join(tmpDir, `test-stickersom-audio18s-${testSuffix}.mp3`);
 const imagePngPath = path.join(tmpDir, `test-stickersom-img-${testSuffix}.png`);
 const probedOggPath = path.join(tmpDir, `test-stickersom-extracted-${testSuffix}.ogg`);
 const probedAudioOnlyOggPath = path.join(tmpDir, `test-stickersom-audioonly-${testSuffix}.ogg`);
 
 try {
+  assert.strictEqual(MAX_SOUND_STICKER_SECONDS, 15, 'Limite máximo de figurinha com som deve ser 15s');
+
   // Gera vídeo MP4 de 7 s com vídeo (320x240) + áudio (440 Hz)
   await execFileAsync(ffmpegPath, [
     '-y',
@@ -400,6 +404,17 @@ try {
     '-c:a', 'aac',
     '-shortest',
     videoWithAudioPath
+  ]);
+
+  // Gera vídeo MP4 de 15 s com movimento (testsrc2) + áudio (440 Hz) para validar limite de 15s e compressão <= 490 KB
+  await execFileAsync(ffmpegPath, [
+    '-y',
+    '-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=15:duration=15',
+    '-f', 'lavfi', '-i', 'sine=f=440:d=15',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+    '-c:a', 'aac',
+    '-shortest',
+    video15sPath
   ]);
 
   // Gera vídeo vertical MP4 de 3 s (180x320, proporção 9:16)
@@ -418,12 +433,12 @@ try {
     silentVideoPath
   ]);
 
-  // Gera áudio MP3 de 12 s para validar limite padrão de 10 s
+  // Gera áudio MP3 de 18 s para validar limite padrão de 15 s
   await execFileAsync(ffmpegPath, [
     '-y',
-    '-f', 'lavfi', '-i', 'sine=f=523:d=12',
+    '-f', 'lavfi', '-i', 'sine=f=523:d=18',
     '-c:a', 'libmp3lame',
-    audio12sPath
+    audio18sPath
   ]);
 
   // Gera imagem PNG sintética (640x360) para testar proporção 512x512
@@ -434,7 +449,7 @@ try {
     imagePngPath
   ]);
 
-  // 1. probeMediaInfo em vídeo com áudio (~7s), vídeo mudo (~3s) e áudio puro (~12s)
+  // 1. probeMediaInfo em vídeo com áudio (~7s), vídeo mudo (~3s) e áudio puro (~18s)
   const avInfo = await probeMediaInfo(videoWithAudioPath);
   assert.strictEqual(avInfo.hasVideo, true, 'Vídeo com áudio deve ter hasVideo=true');
   assert.strictEqual(avInfo.hasAudio, true, 'Vídeo com áudio deve ter hasAudio=true');
@@ -451,15 +466,15 @@ try {
     `Duração esperada ~3s, obtida: ${silentInfo.durationSeconds}`
   );
 
-  const audioOnlyInfo = await probeMediaInfo(audio12sPath);
+  const audioOnlyInfo = await probeMediaInfo(audio18sPath);
   assert.strictEqual(audioOnlyInfo.hasVideo, false, 'Áudio puro deve ter hasVideo=false');
   assert.strictEqual(audioOnlyInfo.hasAudio, true, 'Áudio puro deve ter hasAudio=true');
   assert(
-    audioOnlyInfo.durationSeconds >= 11.5 && audioOnlyInfo.durationSeconds <= 12.5,
-    `Duração esperada ~12s, obtida: ${audioOnlyInfo.durationSeconds}`
+    audioOnlyInfo.durationSeconds >= 17.5 && audioOnlyInfo.durationSeconds <= 18.5,
+    `Duração esperada ~18s, obtida: ${audioOnlyInfo.durationSeconds}`
   );
 
-  // 2. extractOggOpusAudio: vídeo com áudio limitado a 5s e áudio puro limitado ao padrão 10s
+  // 2. extractOggOpusAudio: vídeo com áudio limitado explicitamente a 5s e áudio puro limitado ao padrão 15s
   const oggBuffer = await extractOggOpusAudio(videoWithAudioPath, 5);
   assert(Buffer.isBuffer(oggBuffer), 'extractOggOpusAudio deve retornar Buffer');
   assert(oggBuffer.length > 0, 'extractOggOpusAudio deve retornar Buffer não vazio');
@@ -469,25 +484,25 @@ try {
   const oggInfo = await probeMediaInfo(probedOggPath);
   assert.strictEqual(oggInfo.hasAudio, true, 'OGG extraído deve possuir faixa de áudio');
   assert.strictEqual(oggInfo.hasVideo, false, 'OGG extraído não deve possuir faixa de vídeo');
-  assert(oggInfo.durationSeconds <= 5.5, `OGG extraído deve respeitar limite de 5s (obtido ${oggInfo.durationSeconds})`);
+  assert(oggInfo.durationSeconds <= 5.5, `OGG extraído deve respeitar limite explícito de 5s (obtido ${oggInfo.durationSeconds})`);
 
-  const oggAudioOnly = await extractOggOpusAudio(audio12sPath);
+  const oggAudioOnly = await extractOggOpusAudio(audio18sPath);
   assert.strictEqual(oggAudioOnly.subarray(0, 4).toString('ascii'), 'OggS');
   fs.writeFileSync(probedAudioOnlyOggPath, oggAudioOnly);
   const oggAudioOnlyInfo = await probeMediaInfo(probedAudioOnlyOggPath);
   assert(
-    oggAudioOnlyInfo.durationSeconds >= 9.5 && oggAudioOnlyInfo.durationSeconds <= 10.5,
-    `OGG de áudio puro deve respeitar limite padrão de 10s (obtido ${oggAudioOnlyInfo.durationSeconds})`
+    oggAudioOnlyInfo.durationSeconds >= 14.5 && oggAudioOnlyInfo.durationSeconds <= 15.5,
+    `OGG de áudio puro deve respeitar limite padrão de 15s (obtido ${oggAudioOnlyInfo.durationSeconds})`
   );
 
   // 3. extractOggOpusAudio em vídeo mudo deve rejeitar com NO_AUDIO_STREAM
   await assert.rejects(
-    () => extractOggOpusAudio(silentVideoPath, 5),
+    () => extractOggOpusAudio(silentVideoPath, 15),
     (err) => err instanceof Error && err.message.includes('NO_AUDIO_STREAM')
   );
 
-  // 4. convertVideoToSoundStickerWebp: WebP válido <= 490000 bytes (512x512 animado, blur + cantos arredondados)
-  const animWebp = await convertVideoToSoundStickerWebp(videoWithAudioPath, 5);
+  // 4. convertVideoToSoundStickerWebp: WebP válido <= 490000 bytes (até 15s animado, blur + cantos arredondados)
+  const animWebp = await convertVideoToSoundStickerWebp(videoWithAudioPath, 15);
   assertIsWebpBuffer(animWebp, 'convertVideoToSoundStickerWebp');
   assert(animWebp.length <= 490000, `WebP animado deve ter <= 490000 bytes (obtido ${animWebp.length})`);
   assert.deepStrictEqual(
@@ -497,7 +512,12 @@ try {
   );
   await assertRoundedBlurFormat(animWebp, 'convertVideoToSoundStickerWebp (4:3)', { animated: true });
 
-  const vertAnimWebp = await convertVideoToSoundStickerWebp(verticalVideoPath, 5);
+  const anim15sWebp = await convertVideoToSoundStickerWebp(video15sPath, 15);
+  assertIsWebpBuffer(anim15sWebp, 'convertVideoToSoundStickerWebp (15s movimento)');
+  assert(anim15sWebp.length <= 490000, `WebP animado de 15s com movimento deve ter <= 490000 bytes (obtido ${anim15sWebp.length})`);
+  assert.strictEqual(parseWebpMetadata(anim15sWebp).isAnimated, true, 'WebP de 15s deve manter isAnimated=true');
+
+  const vertAnimWebp = await convertVideoToSoundStickerWebp(verticalVideoPath, 15);
   assertIsWebpBuffer(vertAnimWebp, 'convertVideoToSoundStickerWebp (9:16)');
   assert(vertAnimWebp.length <= 490000, `WebP vertical deve ter <= 490000 bytes (obtido ${vertAnimWebp.length})`);
   await assertRoundedBlurFormat(vertAnimWebp, 'convertVideoToSoundStickerWebp (9:16)', { animated: true });
@@ -778,7 +798,7 @@ try {
     };
     const flowSock = queueManager.wrapSocket(flowRawSock);
 
-    // 4a. Vídeo com áudio (7s -> cortado em 5s, isAnimated: true, preservando ephemeralExpiration)
+    // 4a. Vídeo com áudio (7s -> preserva 7s sem cortar em 5s, isAnimated: true, preservando ephemeralExpiration)
     const ephemeralVideoMsg = {
       ...directVideoMsg,
       message: {
@@ -802,10 +822,33 @@ try {
     assert.strictEqual(avDecoded.stickerMessage?.width, 512);
     assert.strictEqual(avDecoded.stickerMessage?.height, 512);
     assert.strictEqual(avDecoded.stickerMessage?.isAnimated, true);
-    assert.strictEqual(avDecoded.stickerMessage?.audioMessage?.seconds, 5);
+    assert.strictEqual(avDecoded.stickerMessage?.audioMessage?.seconds, 7);
     assert.strictEqual(avDecoded.stickerMessage?.contextInfo?.expiration, 604800);
     assert(!avDecoded.stickerMessage?.contextInfo?.isForwarded, 'Figurinha enviada não deve ter isForwarded=true');
     assert(avDl.createdCopies.every((p) => !fs.existsSync(p)), 'Arquivo temporário de vídeo deve ser removido no finally');
+
+    // 4a-bis. Vídeo com áudio de 15s completo (preserva os 15s)
+    flowSent.length = 0;
+    flowRelayed.length = 0;
+    const video15sMsg = {
+      key: { remoteJid: testChatJid, id: 'VID_15S' },
+      message: {
+        videoMessage: { caption: '/stickersom', seconds: 15, url: 'https://mmg.whatsapp.net/v15' }
+      }
+    };
+    const av15Dl = createCopyDownloader({ video: video15sPath });
+    await processSoundStickerSources(
+      flowSock,
+      testChatJid,
+      video15sMsg,
+      { mode: 'video', videoMsg: video15sMsg },
+      av15Dl.downloader
+    );
+    assert.strictEqual(flowRelayed.length, 1, 'Vídeo de 15s com áudio deve enviar 1 stickerMessage sonora');
+    const av15Decoded = proto.Message.decode(proto.Message.encode(flowRelayed[0].message).finish());
+    assert.strictEqual(av15Decoded.stickerMessage?.isAnimated, true);
+    assert.strictEqual(av15Decoded.stickerMessage?.audioMessage?.seconds, 15);
+    assert(av15Dl.createdCopies.every((p) => !fs.existsSync(p)), 'Arquivo temporário de vídeo 15s deve ser removido no finally');
 
     // 4b. Vídeo mudo (NO_AUDIO_STREAM -> aviso orientando usar /sticker)
     flowSent.length = 0;
@@ -824,10 +867,10 @@ try {
     assert(lastSilentMsg.includes('/sticker'), `Vídeo mudo deve orientar a usar /sticker, obtido: ${lastSilentMsg}`);
     assert(silentDl.createdCopies.every((p) => !fs.existsSync(p)), 'Arquivo temporário de vídeo mudo deve ser removido no finally');
 
-    // 4c. Imagem + áudio citado (12s -> cortado em 10s, isAnimated: false)
+    // 4c. Imagem + áudio citado (18s -> cortado em 15s, isAnimated: false)
     flowSent.length = 0;
     flowRelayed.length = 0;
-    const imgAudDl = createCopyDownloader({ image: imagePngPath, audio: audio12sPath });
+    const imgAudDl = createCopyDownloader({ image: imagePngPath, audio: audio18sPath });
     await processSoundStickerSources(
       flowSock,
       testChatJid,
@@ -841,7 +884,7 @@ try {
     assert.strictEqual(imgAudDecoded.stickerMessage?.width, 512);
     assert.strictEqual(imgAudDecoded.stickerMessage?.height, 512);
     assert.strictEqual(imgAudDecoded.stickerMessage?.isAnimated, false);
-    assert.strictEqual(imgAudDecoded.stickerMessage?.audioMessage?.seconds, 10);
+    assert.strictEqual(imgAudDecoded.stickerMessage?.audioMessage?.seconds, 15);
     assert(imgAudDl.createdCopies.every((p) => !fs.existsSync(p)), 'Arquivos temporários de imagem e áudio devem ser removidos no finally');
 
     // 5. Suporte do /unsticker para audioStickerMessage recebida
@@ -965,9 +1008,10 @@ try {
 } finally {
   for (const filePath of [
     videoWithAudioPath,
+    video15sPath,
     verticalVideoPath,
     silentVideoPath,
-    audio12sPath,
+    audio18sPath,
     imagePngPath,
     probedOggPath,
     probedAudioOnlyOggPath

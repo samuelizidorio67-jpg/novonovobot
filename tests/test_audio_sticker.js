@@ -406,10 +406,10 @@ try {
     videoWithAudioPath
   ]);
 
-  // Gera vídeo MP4 de 15 s com movimento (testsrc2) + áudio (440 Hz) para validar limite de 15s e compressão <= 490 KB
+  // Gera vídeo MP4 de 15 s com movimento (testsrc2 a 30fps) + áudio (440 Hz) para validar limite de 15s, 30 fps e compressão <= 490 KB
   await execFileAsync(ffmpegPath, [
     '-y',
-    '-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=15:duration=15',
+    '-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=30:duration=15',
     '-f', 'lavfi', '-i', 'sine=f=440:d=15',
     '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
     '-c:a', 'aac',
@@ -516,11 +516,21 @@ try {
   assertIsWebpBuffer(anim15sWebp, 'convertVideoToSoundStickerWebp (15s movimento)');
   assert(anim15sWebp.length <= 490000, `WebP animado de 15s com movimento deve ter <= 490000 bytes (obtido ${anim15sWebp.length})`);
   assert.strictEqual(parseWebpMetadata(anim15sWebp).isAnimated, true, 'WebP de 15s deve manter isAnimated=true');
+  const anim15sSharpMeta = await sharp(anim15sWebp, { animated: true }).metadata();
+  assert(
+    (anim15sSharpMeta.pages || 0) >= 420,
+    `WebP animado de 15s deve manter ~30 fps (~450 quadros; obtido ${anim15sSharpMeta.pages})`
+  );
 
   const vertAnimWebp = await convertVideoToSoundStickerWebp(verticalVideoPath, 15);
   assertIsWebpBuffer(vertAnimWebp, 'convertVideoToSoundStickerWebp (9:16)');
   assert(vertAnimWebp.length <= 490000, `WebP vertical deve ter <= 490000 bytes (obtido ${vertAnimWebp.length})`);
   await assertRoundedBlurFormat(vertAnimWebp, 'convertVideoToSoundStickerWebp (9:16)', { animated: true });
+  const vertSharpMeta = await sharp(vertAnimWebp, { animated: true }).metadata();
+  assert(
+    (vertSharpMeta.pages || 0) >= 80,
+    `WebP curto (3s) deve manter ~30 fps (~90 quadros; obtido ${vertSharpMeta.pages})`
+  );
 
   // 5. convertImageToSoundStickerWebp: WebP válido <= 450*1024 bytes (512x512 estático, blur + cantos arredondados)
   const staticWebp = await convertImageToSoundStickerWebp(imagePngPath);

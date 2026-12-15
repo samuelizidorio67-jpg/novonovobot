@@ -157,23 +157,77 @@ function buildBlurStickerFilter({ size, fps = null, blurRadius = 18 }) {
   ].join(';');
 }
 
+function isAnimatedWebpBuffer(buf) {
+  return (
+    Buffer.isBuffer(buf) &&
+    buf.length >= 21 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP' &&
+    buf.subarray(12, 16).toString('ascii') === 'VP8X' &&
+    (buf[20] & 0x02) !== 0
+  );
+}
+
 /**
- * Converte vídeo para figurinha WebP animada (512x512, até `maxSeconds`),
- * com fundo desfocado e cantos arredondados, reduzindo fps/qualidade
- * (e escala em último caso) caso ultrapasse 490000 bytes.
+ * Seleciona a sequência de perfis de compressão priorizando 30 fps em todo o vídeo
+ * conforme a duração efetiva, mantendo o WebP animado abaixo de 490 KB.
+ * @param {number} effectiveSeconds
+ * @returns {Array<{ size: number, fps: number, qscale: number }>}
+ */
+function selectAnimatedStickerPasses(effectiveSeconds) {
+  if (effectiveSeconds <= 6.5) {
+    return [
+      { size: 512, fps: 30, qscale: 45 },
+      { size: 384, fps: 30, qscale: 35 },
+      { size: 320, fps: 30, qscale: 25 },
+      { size: 256, fps: 30, qscale: 20 },
+      { size: 224, fps: 30, qscale: 15 },
+      { size: 256, fps: 24, qscale: 18 }
+    ];
+  }
+
+  if (effectiveSeconds <= 11.5) {
+    return [
+      { size: 512, fps: 30, qscale: 35 },
+      { size: 320, fps: 30, qscale: 22 },
+      { size: 256, fps: 30, qscale: 18 },
+      { size: 224, fps: 30, qscale: 15 },
+      { size: 192, fps: 30, qscale: 12 },
+      { size: 192, fps: 24, qscale: 12 },
+      { size: 192, fps: 18, qscale: 10 }
+    ];
+  }
+
+  return [
+    { size: 512, fps: 30, qscale: 30 },
+    { size: 256, fps: 30, qscale: 15 },
+    { size: 192, fps: 30, qscale: 10 },
+    { size: 160, fps: 30, qscale: 8 },
+    { size: 160, fps: 30, qscale: 3 },
+    { size: 192, fps: 24, qscale: 8 },
+    { size: 160, fps: 20, qscale: 8 }
+  ];
+}
+
+/**
+ * Converte vídeo para figurinha WebP animada (até `maxSeconds`),
+ * com fundo desfocado e cantos arredondados, priorizando 30 fps
+ * com compressão inter-quadros (`libwebp_anim`) e reduzindo resolução/qualidade
+ * (e fps apenas em último caso) caso ultrapasse 490000 bytes.
  * @param {string} inputPath
  * @param {number} [maxSeconds=15]
  * @returns {Promise<Buffer>}
  */
 export async function convertVideoToSoundStickerWebp(inputPath, maxSeconds = MAX_SOUND_STICKER_SECONDS) {
-  const passes = [
-    { size: 512, fps: 10, qscale: 45 },
-    { size: 512, fps: 8, qscale: 30 },
-    { size: 512, fps: 6, qscale: 20 },
-    { size: 384, fps: 6, qscale: 20 },
-    { size: 320, fps: 5, qscale: 15 },
-    { size: 256, fps: 4, qscale: 12 }
-  ];
+  let effectiveSeconds = maxSeconds;
+  try {
+    const info = await probeMediaInfo(inputPath);
+    if (info.durationSeconds > 0) {
+      effectiveSeconds = Math.min(info.durationSeconds, maxSeconds);
+    }
+  } catch (_) {}
+
+  const passes = selectAnimatedStickerPasses(effectiveSeconds);
 
   const masksBySize = new Map();
   let lastBuffer = null;
@@ -186,16 +240,18 @@ export async function convertVideoToSoundStickerWebp(inputPath, maxSeconds = MAX
         masksBySize.set(pass.size, maskPath);
       }
 
-      const vf = buildBlurStickerFilter({ size: pass.size, fps: pass.fps });
-      const buffer = await runFfmpegToBuffer('stickersom-anim', 'webp', [
+      const blurRadius = Math.max(6, Math.round((pass.size * 18) / 512));
+      const vf = buildBlurStickerFilter({ size: pass.size, fps: pass.fps, blurRadius });
+      const encodeWithCodec = (codec) => runFfmpegToBuffer('stickersom-anim', 'webp', [
         '-y',
         '-ss', '00:00:00',
         '-t', String(maxSeconds),
         '-i', inputPath,
+        '-framerate', String(pass.fps),
         '-loop', '1',
         '-i', maskPath,
         '-filter_complex', vf,
-        '-vcodec', 'libwebp',
+        '-vcodec', codec,
         '-loop', '0',
         '-t', String(maxSeconds),
         '-qscale', String(pass.qscale),
@@ -203,6 +259,18 @@ export async function convertVideoToSoundStickerWebp(inputPath, maxSeconds = MAX
         '-an',
         '-vsync', '0'
       ]);
+
+      let buffer;
+      try {
+        buffer = await encodeWithCodec('libwebp_anim');
+        // Vídeos 100% estáticos (quadros idênticos) são colapsados em 1 quadro pelo libwebp_anim;
+        // nesse caso gera via libwebp para preservar o container WebP animado.
+        if (!isAnimatedWebpBuffer(buffer)) {
+          buffer = await encodeWithCodec('libwebp');
+        }
+      } catch (_) {
+        buffer = await encodeWithCodec('libwebp');
+      }
 
       lastBuffer = buffer;
       if (buffer.length <= MAX_ANIMATED_WEBP_BYTES) {

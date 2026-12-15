@@ -39,7 +39,8 @@ async function convertWebpToPng(inputPath) {
   } catch (ffmpegErr) {
     try {
       const { default: sharp } = await import('sharp');
-      await sharp(inputPath, { page: 0 }).png().toFile(outputPath);
+      const inputBuffer = await fs.promises.readFile(inputPath);
+      await sharp(inputBuffer, { page: 0 }).png().toFile(outputPath);
       return outputPath;
     } catch (_) {
       if (fs.existsSync(outputPath)) {
@@ -141,7 +142,8 @@ async function convertWebpToMp4(inputPath) {
     const tempGifPath = path.join(os.tmpdir(), `unsticker-anim-${Date.now()}-${Math.floor(Math.random() * 1e6)}.gif`);
     try {
       const { default: sharp } = await import('sharp');
-      await sharp(inputPath, { animated: true }).gif().toFile(tempGifPath);
+      const inputBuffer = await fs.promises.readFile(inputPath);
+      await sharp(inputBuffer, { animated: true }).gif().toFile(tempGifPath);
       return await transcodeToMp4(tempGifPath, outputPath);
     } catch (_) {
       if (fs.existsSync(outputPath)) {

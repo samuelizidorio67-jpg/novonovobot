@@ -60,7 +60,6 @@ import { handleQueueStatsCommand } from './commands/admin_extra/queueStats.js';
 
 // Módulos do Sistema de Interação Inteligente
 import { AutoReply } from './interaction/AutoReply.js';
-import { conversationMemory } from './interaction/ConversationMemory.js';
 
 dotenv.config();
 const prefix = process.env.PREFIX || '/';
@@ -378,15 +377,7 @@ export async function handleMessages(rawSock, msg) {
     return;
   }
 
-  // Se for um comando, registra também na memória de conversa
-  conversationMemory.addMessage(from, {
-    id: msg.key.id,
-    sender,
-    senderName: msg.pushName || sender.split('@')[0],
-    text: body,
-    timestamp: msg.messageTimestamp,
-    isBot: false
-  });
+  // Comandos com prefixo não entram na memória de conversa da IA para não poluir o contexto com comandos soltos (/mamada, /play, etc.)
 
   const args = body.slice(prefix.length).trim().split(/ +/);
   const command = args.shift().toLowerCase();

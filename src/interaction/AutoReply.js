@@ -242,16 +242,19 @@ export class AutoReply {
         imageDataUrl = await downloadImageAsDataUrl(imageTarget.imageMessage);
       }
 
+      const rawQuotedText = extractQuotedText(contextInfo?.quotedMessage);
+
       if (!cleanPrompt) {
         cleanPrompt = imageDataUrl
           ? (imageTarget?.source === 'quoted'
             ? 'Olha essa imagem que citaram e comenta!'
             : 'Olha essa imagem que eu mandei e comenta!')
-          : 'Olá!';
+          : (rawQuotedText
+            ? 'Comenta essa mensagem que citaram!'
+            : 'Olá!');
       }
 
-      const rawQuotedText = extractQuotedText(contextInfo?.quotedMessage);
-      const quotedText = (isReplyingToBot || isPrivate) ? rawQuotedText : '';
+      const quotedText = rawQuotedText;
       const context = await ContextManager.buildContext(sock, msg, null, {
         chatJid: from,
         sender,

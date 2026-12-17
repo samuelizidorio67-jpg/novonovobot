@@ -31,7 +31,9 @@ export class AIService {
         const rawHistory = conversationMemory.getRawHistory(context.chatJid);
         const lastBotMsg = [...rawHistory].reverse().find((m) => m.isBot);
         const quotedSnippet = context.quotedText.slice(0, 140).trim();
-        if (quotedSnippet && (!lastBotMsg || !lastBotMsg.text.includes(quotedSnippet.slice(0, 40)))) {
+        const alreadyLastBotMsg = context.quotedFromBot !== false &&
+          Boolean(lastBotMsg && lastBotMsg.text.includes(quotedSnippet.slice(0, 40)));
+        if (quotedSnippet && !alreadyLastBotMsg) {
           const quotePrefix = context.quotedFromBot === false
             ? `(citando a mensagem "${quotedSnippet}")`
             : `(respondendo à sua mensagem "${quotedSnippet}")`;
@@ -52,7 +54,9 @@ export class AIService {
       );
 
       const response = await askAiChat(messages, {
-        temperature: 0.95,
+        temperature: 0.7,
+        top_p: 0.8,
+        presence_penalty: 0.8,
         max_tokens: context.imageDataUrl ? 220 : 160
       });
 
@@ -67,6 +71,7 @@ export class AIService {
         .replace(/^WhatsApp Automation Bot:\s*/i, '')
         .replace(/^\[WhatsApp Automation Bot\]:\\s*/i, '')
         .replace(/^Bot:\s*/i, '')
+        .replace(/([a-zA-ZÀ-ÿ])\1{8,}/gu, (_, ch) => ch.repeat(8))
         .trim();
 
       return cleaned || 'oxi deu branco aqui kkkkk fala de novo';

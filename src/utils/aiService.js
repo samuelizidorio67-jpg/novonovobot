@@ -98,14 +98,21 @@ function parseRetryAfterMs(err) {
 }
 
 function montarPayloadGroq(messages, options, maxTokens) {
-  return {
+  const reasoningEffort = options.reasoningEffort || 'none';
+  const defaultTopP = reasoningEffort === 'none' ? 0.8 : 0.95;
+  const payload = {
     model: GROQ_MODEL,
     messages,
     temperature: options.temperature !== undefined ? options.temperature : 0.6,
+    top_p: options.top_p !== undefined ? options.top_p : defaultTopP,
     max_completion_tokens: maxTokens,
     reasoning_format: 'hidden',
-    reasoning_effort: options.reasoningEffort || 'none'
+    reasoning_effort: reasoningEffort
   };
+  if (Number.isFinite(options.presence_penalty)) {
+    payload.presence_penalty = options.presence_penalty;
+  }
+  return payload;
 }
 
 /**
